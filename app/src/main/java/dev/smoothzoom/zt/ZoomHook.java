@@ -1,273 +1,432 @@
 package dev.smoothzoom.zt;
 
 import android.animation.Animator;
-import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.SharedPreferences;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
-import android.view.animation.AccelerateDecelerateInterpolator;
+import android.util.Range;
+
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Field;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
 
 /**
- * For the verified Camera 6.7.000480.0 P4.J preset-video path only.
- * Change its existing animator, never replay zoom commands or alter camera limits.
+ * Camera-only, independently authored experimental hook for MiuiCamera 6.7.000480.0.
+ * This intentionally does not hook HAL limits, system_server, or camera lens switches.
  */
 public final class ZoomHook extends XposedModule {
     private static final String TAG="SmoothZoom17T";
     private static final String CAMERA="com.android.camera";
-    private static final int VIDEO=162, KEYFRAMES=33, MAX_LOG=300;
-    private final AtomicInteger lines=new AtomicInteger();
-    private final ThreadLocal<Session> building=new ThreadLocal<>(), frame=new ThreadLocal<>();
-    // All map accesses on the camera main thread. Sessions do not retain map keys.
-    private final WeakHashMap<ValueAnimator,Session> sessions=new WeakHashMap<>();
-    private final TimeInterpolator easing=new AccelerateDecelerateInterpolator();
-    private SharedPreferences prefs;
-    private String process="";
-    private boolean installed;
-    private Field nativeAnimator, nativeStartRatio, modeField, mapperField;
-    private Method mapRatio, getZoom;
-    private Class<?> videoManager;
-    private int seq, skips;
+    private static final String GROUP="settings";
+    private static final long FRAME_MS=33L;
+    private static final float EPS=0.002f;
+    private final ThreadLocal<Boolean> replay=ThreadLocal.withInitial(()->false);
+    private final WeakHashMap<Object,Ramp> ramps=new WeakHashMap<>();
+    // Main-thread only; temporarily yield to a native stream rather than fight it.
+    private final WeakHashMap<Object,Long> nativeUntil=new WeakHashMap<>();
+    private final AtomicInteger foreignGeneration=new AtomicInteger();
+    // A real preset is identified by the verified native callback, NOT by a float
+    // value (manual zoom can also pass 1x, 2x, etc.).
+    private final WeakHashMap<Object,Preset> ownerPresets=new WeakHashMap<>();
+    private final WeakHashMap<ValueAnimator,Preset> animatorPresets=new WeakHashMap<>();
+    private final ThreadLocal<Preset> nativeCallback=new ThreadLocal<>();
+    private Field nativeAnimator,fragmentMode,frameOwner,frameTarget,frameAction,endOwner,endTarget,endAction;
+    private boolean presetReady;
+    private int sequence;
 
-    private static final class Session {
-        final int id, mode, action;
-        final WeakReference<Object> owner;
-        final float from, to;
-        final int duration;
-        final boolean apply;
-        long startAt=-1, lastSample=-1;
-        int frames, requests, accepted;
-        float first=Float.NaN,last=Float.NaN,actual=Float.NaN;
-        boolean configured, ended;
-        Session(Object owner,int id,int mode,int action,float from,float to,int duration,boolean apply){
-            this.owner=new WeakReference<>(owner);
-            this.id=id;this.mode=mode;this.action=action;this.from=from;this.to=to;
-            this.duration=duration;this.apply=apply;
+    private static final class Preset {
+        final int id,action,generation;
+        final float target;
+        WeakReference<Object> manager;
+        boolean claimed,superseded,released;
+        Preset(int id,float target,int action,int generation){
+            this.id=id;this.target=target;this.action=action;this.generation=generation;
         }
     }
+    private final AtomicInteger legacyCalls=new AtomicInteger();
+    private final AtomicInteger rampCalls=new AtomicInteger();
+    private Handler main;
+    private Method setter, getter, rangeGetter, isAlive;
+    private Field ownerField;
+    private Class<?> videoManager;
+    private SharedPreferences prefs;
+    private boolean installed;
+    private String process="";
 
-    @Override public void onModuleLoaded(ModuleLoadedParam p){
-        process=p.getProcessName();
-        info("V6_MODULE process="+process);
+    @Override public void onModuleLoaded(ModuleLoadedParam param) {
+        process=param.getProcessName();
     }
-    @Override public void onPackageReady(PackageReadyParam p){
-        if(installed||!CAMERA.equals(p.getPackageName())||!p.isFirstPackage()
-                ||!CAMERA.equals(process))return;
-        installed=true;
-        ClassLoader loader=p.getClassLoader();
-        try{prefs=getRemotePreferences("settings");}catch(Throwable t){info("V6_SETTINGS_ERROR "+t.getClass().getSimpleName());}
-        info("V6_READY enabled="+enabled()+" duration="+duration());
-        try{
-            Class<?> fragment=Class.forName("P4.J",false,loader);
-            Class<?> base=Class.forName("com.android.camera.fragment.h",false,loader);
-            Class<?> factory=Class.forName("nt.i",false,loader);
-            Class<?> mapping=Class.forName("ot.T$a",false,loader);
-            nativeAnimator=field(fragment,"n",ValueAnimator.class);
-            nativeStartRatio=field(fragment,"l",float.class);
-            modeField=field(base,"mCurrentMode",int.class);
-            mapperField=field(factory,"e",mapping);
-            mapRatio=method(mapping,"b",float.class,float.class);
 
-            // Scope creation to the exact native animation method. Hook the factory return
-            // before stock attaches listeners; use start as a fallback if factory was inlined.
-            bind(method(fragment,"tt",void.class,float.class,int.class,boolean.class),this::preset);
-            bind(method(factory,"n",ValueAnimator.class,float.class,float.class),this::factory);
-            bind(method(ValueAnimator.class,"start",void.class),this::start);
-            info("V6_PRESET_HOOKS_READY");
-        }catch(Throwable t){info("V6_PRESET_UNAVAILABLE "+t);}
-        try{
-            Class<?> cb=Class.forName("P4.x",false,loader);
-            bind(method(cb,"onAnimationUpdate",void.class,ValueAnimator.class),this::update);
-            info("V6_FRAME_HOOK_READY");
-        }catch(Throwable t){info("V6_FRAME_UNAVAILABLE "+t.getClass().getSimpleName());}
-        try{
-            Class<?> end=Class.forName("P4.J$e",false,loader);
-            bind(method(end,"onAnimationEnd",void.class,Animator.class),c->finish(c,"END"));
-            bind(method(end,"onAnimationCancel",void.class,Animator.class),c->finish(c,"CANCEL"));
-            info("V6_END_HOOKS_READY");
-        }catch(Throwable t){info("V6_END_UNAVAILABLE "+t.getClass().getSimpleName());}
-        try{
+    @Override public void onPackageReady(PackageReadyParam param) {
+        if (!CAMERA.equals(param.getPackageName()) || !CAMERA.equals(process) || !param.isFirstPackage() || installed) return;
+        installed=true;
+        main=new Handler(Looper.getMainLooper());
+        ClassLoader loader=param.getClassLoader();
+        try { prefs=getRemotePreferences(GROUP); } catch (Throwable t) {
+            info("Settings unavailable; leaving smoothing disabled.");
+        }
+        try {
             Class<?> manager=Class.forName("r9.e",false,loader);
             videoManager=Class.forName("s9.L",false,loader);
-            if(!manager.isAssignableFrom(videoManager))throw new IllegalStateException("manager hierarchy");
-            getZoom=method(manager,"k1",float.class);
-            bind(method(manager,"F0",boolean.class,float.class,int.class),this::observeRequest);
-            info("V6_REQUEST_HOOK_READY");
-        }catch(Throwable t){info("V6_REQUEST_UNAVAILABLE "+t.getClass().getSimpleName());}
+            if (!manager.isAssignableFrom(videoManager)) throw new IllegalStateException("Video manager hierarchy changed.");
+            setter=manager.getDeclaredMethod("F0",float.class,int.class);
+            getter=manager.getDeclaredMethod("k1");
+            rangeGetter=manager.getDeclaredMethod("P0");
+            ownerField=manager.getDeclaredField("b");
+            Class<?> cameraModule=Class.forName("com.android.camera.module.b0",false,loader);
+            isAlive=cameraModule.getMethod("isDeviceAndModuleAlive");
+            if (setter.getReturnType()!=boolean.class || getter.getReturnType()!=float.class ||
+                rangeGetter.getReturnType()!=Range.class || isAlive.getReturnType()!=boolean.class)
+                throw new IllegalStateException("Camera method signatures differ.");
+            setter.setAccessible(true); getter.setAccessible(true); rangeGetter.setAccessible(true);
+            ownerField.setAccessible(true); isAlive.setAccessible(true);
+            hook(setter).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::onZoom);
+            info("READY: camera zoom manager r9.e.F0(float,int) and video subclass s9.L matched.");
+        } catch (Throwable t) {
+            info("UNSUPPORTED zoom manager: "+t);
+        }
+
+        try {
+            installPresetHooks(loader);
+        } catch(Throwable t) {
+            info("V7_PRESET_UNAVAILABLE "+t.getClass().getSimpleName());
+        }
+        info("V7_READY enabled="+enabled()+" duration="+duration()+" presetHooks="+presetReady);
+
+        // These are observation-only. Some builds route video through newer features,
+        // so a diagnostic hit alone does not mean that smoothing was applied.
+        observe(loader,"Fn.f","h",float.class,int.class);
+        observe(loader,"jn.h","b",float.class,int.class);
+        try { observe(loader,"Om.p","l",float.class,int.class,Class.forName("Cw.c",false,loader)); }
+        catch (Throwable t) { info("Optional newer-path type unavailable."); }
     }
-    private Field field(Class<?> c,String name,Class<?> type)throws Exception{
+    private void info(String message) {
+        try { Log.w(TAG,message); } catch (Throwable ignored) {}
+        try { log(Log.WARN,TAG,message); } catch (Throwable ignored) {}
+    }
+    private void observe(ClassLoader loader,String cls,String name,Class<?>... types) {
+        try {
+            Method method=Class.forName(cls,false,loader).getDeclaredMethod(name,types);
+            AtomicInteger count=new AtomicInteger();
+            hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->{
+                int i=count.incrementAndGet();
+                if (i<=8) info("OBSERVE "+cls+"."+name+" args="+c.getArgs().subList(0,2));
+                return c.proceed();
+            });
+            info("Observer ready: "+cls+"."+name);
+        } catch (Throwable t) { info("Optional observer unavailable: "+cls+"."+name); }
+    }
+    private boolean enabled() {
+        try { return prefs!=null && prefs.getBoolean("enabled_replay_v7",false); }
+        catch (Throwable t) { return false; }
+    }
+    private int duration() {
+        try { return ZoomMath.duration(prefs.getInt("duration_replay_v7",300)); }
+        catch (Throwable t) { return 300; }
+    }
+    private boolean alive(Object manager) {
+        try {
+            Object raw=ownerField.get(manager);
+            Object owner=raw instanceof WeakReference?((WeakReference<?>)raw).get():null;
+            return owner!=null && Boolean.TRUE.equals(isAlive.invoke(owner));
+        } catch (Throwable t) {return false;}
+    }
+    @SuppressWarnings("unchecked")
+    private Float safeTarget(Object manager,float target) throws Exception {
+        if (!Float.isFinite(target)) return null;
+        Object rawRange=rangeGetter.invoke(manager);
+        if (!(rawRange instanceof Range)) return null;
+        Range<?> range=(Range<?>)rawRange;
+        if (!(range.getLower() instanceof Float) || !(range.getUpper() instanceof Float)) return null;
+        float lo=(Float)range.getLower(),hi=(Float)range.getUpper();
+        if (!Float.isFinite(lo)||!Float.isFinite(hi)||lo<=0||hi<lo) return null;
+        return ZoomMath.clamp(target,lo,hi);
+    }
+    private Field checkedField(Class<?> c,String name,Class<?> type)throws Exception{
         Field f=c.getDeclaredField(name);
-        if(f.getType()!=type)throw new IllegalStateException("field signature "+name);
+        if(f.getType()!=type)throw new IllegalStateException("field type "+name);
         f.setAccessible(true);return f;
     }
-    private Method method(Class<?> c,String name,Class<?> result,Class<?>... args)throws Exception{
+    private Method checkedMethod(Class<?> c,String name,Class<?> ret,Class<?>... args)throws Exception{
         Method m=c.getDeclaredMethod(name,args);
-        if(m.getReturnType()!=result)throw new IllegalStateException("method signature "+name);
+        if(m.getReturnType()!=ret)throw new IllegalStateException("method type "+name);
         m.setAccessible(true);return m;
     }
-    private void bind(Method m,XposedInterface.Hooker h){
-        hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(h);
+    private void installPresetHooks(ClassLoader loader)throws Exception{
+        // Resolve every signature before enabling ownership. These exact paths were
+        // observed on this phone in v0.6; no global animator or camera2 hook.
+        Class<?> j=Class.forName("P4.J",false,loader);
+        Class<?> base=Class.forName("com.android.camera.fragment.h",false,loader);
+        Class<?> x=Class.forName("P4.x",false,loader);
+        Class<?> end=Class.forName("P4.J$e",false,loader);
+        nativeAnimator=checkedField(j,"n",ValueAnimator.class);
+        fragmentMode=checkedField(base,"mCurrentMode",int.class);
+        frameOwner=checkedField(x,"a",j);
+        frameTarget=checkedField(x,"b",float.class);
+        frameAction=checkedField(x,"c",int.class);
+        endOwner=checkedField(end,"g",j);
+        endTarget=checkedField(end,"a",float.class);
+        endAction=checkedField(end,"d",int.class);
+        Method tt=checkedMethod(j,"tt",void.class,float.class,int.class,boolean.class);
+        Method update=checkedMethod(x,"onAnimationUpdate",void.class,ValueAnimator.class);
+        Method finish=checkedMethod(end,"onAnimationEnd",void.class,Animator.class);
+        Method cancel=checkedMethod(end,"onAnimationCancel",void.class,Animator.class);
+        hook(tt).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::presetEntry);
+        hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,false,false));
+        hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,false));
+        hook(cancel).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,true));
+        presetReady=true;
     }
-    private boolean main(){return Looper.myLooper()==Looper.getMainLooper();}
-    private boolean enabled(){try{return prefs!=null&&prefs.getBoolean("enabled_native_v6",false);}catch(Throwable t){return false;}}
-    private int duration(){try{return Math.max(120,Math.min(1200,prefs==null?1000:prefs.getInt("duration_v6",1000)));}catch(Throwable t){return 1000;}}
-    private static boolean presetRatio(float f){
-        if(!Float.isFinite(f))return false;
-        for(float p:new float[]{0.6f,1f,2f,5f,10f})if(Math.abs(f-p)<=Math.max(.035f,p*.015f))return true;
+    private boolean onMain(){return Looper.myLooper()==Looper.getMainLooper();}
+    private boolean knownPreset(float target){
+        if(!Float.isFinite(target))return false;
+        for(float p:new float[]{0.6f,1f,2f,5f,10f})if(Math.abs(p-target)<=Math.max(.035f,p*.015f))return true;
         return false;
     }
-    private Object preset(XposedInterface.Chain c)throws Throwable{
-        if(!main()||c.getThisObject()==null)return c.proceed();
+    private Object presetEntry(XposedInterface.Chain c)throws Throwable{
+        if(!presetReady||!onMain()||c.getThisObject()==null)return c.proceed();
         Object owner=c.getThisObject();
-        float from,to;
-        int mode,action;
+        int mode,action;float target;
         try{
-            from=nativeStartRatio.getFloat(owner);to=(Float)c.getArg(0);
-            mode=modeField.getInt(owner);action=(Integer)c.getArg(1);
-        }catch(Throwable t){info("V6_PRESET_ERROR "+t.getClass().getSimpleName());return c.proceed();}
-        if(mode!=VIDEO||!presetRatio(to)||!Float.isFinite(from)||from<=0||Math.abs(from-to)<.005f){
-            if(skips++<12)info("V6_SKIP mode="+mode+" from="+from+" to="+to+" action="+action);
-            return c.proceed();
-        }
-        Session s=new Session(owner,++seq,mode,action,from,to,duration(),enabled());
-        info("V6_PRESET id="+s.id+" from="+s.from+" to="+s.to+" mode="+s.mode+" action="+s.action+" duration="+s.duration+" enabled="+s.apply);
-        Session previous=building.get();building.set(s);
-        try{
-            return c.proceed();
-        }finally{
-            if(previous==null)building.remove();else building.set(previous);
-        }
-    }
-    private Object factory(XposedInterface.Chain c)throws Throwable{
-        Object result=c.proceed();
-        Session s=building.get();
-        if(!main()||s==null||!(result instanceof ValueAnimator))return result;
-        try{
-            if(Math.abs((Float)c.getArg(0)-s.from)>.005f||Math.abs((Float)c.getArg(1)-s.to)>.005f)return result;
-            ValueAnimator a=(ValueAnimator)result;
-            sessions.put(a,s);
-            configure(a,s,"FACTORY");
-        }catch(Throwable t){info("V6_FACTORY_ERROR id="+s.id+" "+t.getClass().getSimpleName());}
-        return result;
-    }
-    private Object start(XposedInterface.Chain c)throws Throwable{
-        if(!main()||!(c.getThisObject() instanceof ValueAnimator))return c.proceed();
-        ValueAnimator a=(ValueAnimator)c.getThisObject();
-        Session s=sessions.get(a);
-        if(s==null){
-            // Factory may be inlined by ART. Only the exact field assigned by tt
-            // can use the start fallback; nested/unrelated animation starts pass through.
-            Session candidate=building.get();
-            if(candidate==null)return c.proceed();
-            boolean matches;
+            mode=fragmentMode.getInt(owner);
+            target=(Float)c.getArgs().get(0);action=(Integer)c.getArgs().get(1);
+        }catch(Throwable t){return c.proceed();}
+        Preset old=ownerPresets.remove(owner);
+        if(old!=null)retire(old,"new request");
+        if(!enabled()||mode!=162||!knownPreset(target))return c.proceed();
+        Object before=null;
+        try{before=nativeAnimator.get(owner);}catch(Throwable ignored){}
+        Preset p=new Preset(++sequence,target,action,foreignGeneration.get());
+        ownerPresets.put(owner,p);
+        info("V7_PRESET id="+p.id+" target="+target+" action="+action);
+        try{return c.proceed();}
+        finally{
+            // Associate only the exact stock animator assigned to fragment.n. A
+            // synchronous first frame can also associate it via presetCallback.
             try{
-                Object owner=candidate.owner.get();
-                matches=owner!=null&&nativeAnimator.get(owner)==a;
-            }catch(IllegalAccessException e){matches=false;}
-            if(!matches)return c.proceed();
-            sessions.put(a,candidate);
-            s=candidate;
-            configure(a,s,"START");
+                Object a=nativeAnimator.get(owner);
+                if(a instanceof ValueAnimator && a!=before && ownerPresets.get(owner)==p){
+                    Preset assigned=animatorPresets.get(a);
+                    if(assigned==null||assigned==p)animatorPresets.put((ValueAnimator)a,p);
+                }
+            }catch(Throwable ignored){}
+        }
+    }
+    private Object presetCallback(XposedInterface.Chain c,boolean terminal,boolean cancelled)throws Throwable{
+        if(!presetReady||!onMain()||!(c.getArgs().get(0) instanceof ValueAnimator))return c.proceed();
+        ValueAnimator animator=(ValueAnimator)c.getArgs().get(0);
+        Preset p=animatorPresets.get(animator);
+        if(p==null){
+            // First synchronous update may occur before tt returns.
+            try{
+                Object cb=c.getThisObject();
+                Object owner=(terminal?endOwner:frameOwner).get(cb);
+                float target=(terminal?endTarget:frameTarget).getFloat(cb);
+                int action=(terminal?endAction:frameAction).getInt(cb);
+                Preset found=ownerPresets.get(owner);
+                if(found!=null&&nativeAnimator.get(owner)==animator&&
+                    Math.abs(target-found.target)<=EPS&&action==found.action){
+                    p=found;animatorPresets.put(animator,p);
+                }
+            }catch(Throwable ignored){}
+        }
+        if(p==null)return c.proceed();
+        if(cancelled)retire(p,"native cancel");
+        Preset prior=nativeCallback.get();
+        nativeCallback.set(p);
+        try{return c.proceed();}
+        finally{
+            if(prior==null)nativeCallback.remove();else nativeCallback.set(prior);
+            // Natural native end must not jump the actual zoom prematurely or
+            // stop the v0.2 ramp. The queued ramp completes independently.
+        }
+    }
+    private void retire(Preset p,String why){
+        if(p.superseded)return;
+        p.superseded=true;
+        Object m=p.manager==null?null:p.manager.get();
+        Ramp r=m==null?null:ramps.get(m);
+        if(r!=null&&r.source==p){
+            r.cancel();ramps.remove(m);
+            info("V7_YIELD id="+p.id+" reason="+why);
+        }
+    }
+    // null means pass through to stock. TRUE means the stock request has been
+    // accepted by our single v0.2 ramp, or is a duplicate/stale native frame.
+    private Boolean handlePreset(Preset p,Object manager,int action)throws Exception{
+        if(p==null||p.released||action!=p.action)return null;
+        if(p.claimed){
+            // Do not block another manager after a mode/device change.
+            if(p.manager==null||p.manager.get()!=manager){retire(p,"manager changed");p.released=true;return null;}
+            return Boolean.TRUE;
+        }
+        if(p.superseded)return Boolean.TRUE;
+        if(p.generation!=foreignGeneration.get()){p.released=true;return null;}
+        Float target=safeTarget(manager,p.target);
+        float current=(Float)getter.invoke(manager);
+        if(target==null||!Float.isFinite(current)||current<=0){p.released=true;return null;}
+        Ramp previous=ramps.get(manager);
+        if(previous!=null){previous.cancel();ramps.remove(manager);if(previous.source!=null)retire(previous.source,"preset retarget");}
+        nativeUntil.remove(manager);
+        if(Math.abs(target-current)<=EPS){
+            p.claimed=true;p.manager=new WeakReference<>(manager);
+            info("V7_ALREADY_TARGET id="+p.id+" ratio="+current);
+            return Boolean.TRUE;
+        }
+        Ramp ramp=new Ramp(manager,current,target,action,duration(),true,p);
+        ramps.put(manager,ramp);
+        if(!main.postDelayed(ramp,FRAME_MS)){
+            ramps.remove(manager);p.released=true;return null;
+        }
+        p.manager=new WeakReference<>(manager);
+        p.claimed=true;
+        info("V7_RAMP id="+p.id+" from="+current+" to="+target+" duration="+ramp.duration);
+        return Boolean.TRUE;
+    }
+    private Object onZoom(XposedInterface.Chain chain) throws Throwable {
+        if (Boolean.TRUE.equals(replay.get())) return chain.proceed();
+        Object manager=chain.getThisObject();
+        if (manager==null || videoManager==null || !videoManager.isInstance(manager)) return chain.proceed();
+        if (legacyCalls.incrementAndGet()<=60) info("VIDEO_ZOOM: target="+chain.getArgs().get(0)+
+            " action="+chain.getArgs().get(1)+" main="+(Looper.myLooper()==Looper.getMainLooper()));
+        // A native request on another thread wins over queued animation frames.
+        if (Looper.myLooper()!=Looper.getMainLooper()) {
+            foreignGeneration.incrementAndGet();
+            return chain.proceed();
+        }
+        Ramp previous=ramps.get(manager);
+        if (!enabled() || !alive(manager)) {
+            if (previous!=null) {
+                previous.cancel();ramps.remove(manager);
+                if(previous.source!=null)previous.source.released=true;
+            }
+            nativeUntil.remove(manager);
+            return chain.proceed();
+        }
+        try {
+            float requested=(Float)chain.getArgs().get(0);
+            int action=(Integer)chain.getArgs().get(1);
+            Preset p=nativeCallback.get();
+            if(p!=null){
+                Boolean handled=handlePreset(p,manager,action);
+                if(handled!=null)return handled;
+            }
+            // An input outside the verified callback wins over the old preset.
+            // Its future known-native callbacks remain suppressed if already claimed.
+            if(previous!=null&&previous.source!=null){
+                retire(previous.source,"external zoom input");
+                previous=null;
+            }
+            Float target=safeTarget(manager,requested);
+            float now=(Float)getter.invoke(manager);
+            boolean preset=ZoomMath.isPreset(requested);
+            long clock=SystemClock.uptimeMillis();
+            boolean previousLive=previous!=null && !previous.cancelled &&
+                previous.generation==foreignGeneration.get();
+            // A repeated preset must not restart an animation from a stale zoom value.
+            if (previousLive && previous.preset && preset && target!=null &&
+                Math.abs(previous.target-target)<=EPS && previous.action==action) {
+                return Boolean.TRUE;
+            }
+            // A stream of intermediate updates (or user dragging) supersedes our preset.
+            // Keep passing through until the stream has been quiet for 120 ms.
+            Long until=nativeUntil.get(manager);
+            if ((previousLive && previous.preset && !preset) ||
+                (until!=null && clock<until)) {
+                if (previous!=null) { previous.cancel(); ramps.remove(manager); }
+                nativeUntil.put(manager,clock+120L);
+                if (previousLive) info("NATIVE_HANDOFF: target="+requested+" action="+action);
+            } else {
+                nativeUntil.remove(manager);
+                if (previous!=null) { previous.cancel(); ramps.remove(manager); }
+                if (target!=null && Float.isFinite(now) && now>0 && Math.abs(target-now)>EPS) {
+                    Ramp ramp=new Ramp(manager,now,target,action,duration(),preset,null);
+                    ramps.put(manager,ramp);
+                    // Avoid sending the old zoom ratio again right after a preset tap.
+                    boolean queued=preset?main.postDelayed(ramp,FRAME_MS):main.post(ramp);
+                    if (queued) {
+                        if (rampCalls.incrementAndGet()<=40) info("RAMP: "+now+" -> "+target+
+                            " in "+ramp.duration+" ms preset="+preset+" action="+action);
+                        return Boolean.TRUE;
+                    }
+                    ramps.remove(manager);
+                }
+            }
+        } catch (Throwable t) {
+            if (previous!=null) { previous.cancel(); ramps.remove(manager); }
+            info("Ramp skipped: "+t.getClass().getSimpleName());
+        }
+        return chain.proceed();
+    }
+    private final class Ramp implements Runnable {
+        final WeakReference<Object> reference;
+        final float start,target;
+        final int action,duration,generation;
+        final boolean preset;
+        final Preset source;
+        final long began=SystemClock.uptimeMillis();
+        boolean cancelled;
+        int sample;
+        Ramp(Object manager,float start,float target,int action,int duration,boolean preset,Preset source) {
+            reference=new WeakReference<>(manager);
+            this.start=start; this.target=target; this.action=action; this.duration=duration;
+            this.preset=preset; this.source=source; this.generation=foreignGeneration.get();
+        }
+        void cancel(){cancelled=true; main.removeCallbacks(this);}
+        @Override public void run(){
+            Object manager=reference.get();
+            if(cancelled || manager==null || ramps.get(manager)!=this) return;
+            if(generation!=foreignGeneration.get() || !enabled() || !alive(manager)){
+                ramps.remove(manager);
+                if(source!=null)retire(source,"state changed");
+                return;
+            }
+            float progress=Math.min(1f,(SystemClock.uptimeMillis()-began)/(float)duration);
+            try{
+                float value=preset?ZoomMath.interpolatePreset(start,target,progress):ZoomMath.interpolate(start,target,progress);
+                Float safe=safeTarget(manager,value);
+                if(safe==null){ramps.remove(manager);if(source!=null)source.released=true;return;}
+                if(preset){
+                    // Never pull the zoom backwards if the camera has already moved
+                    // ahead of our next scheduled frame. Preserve monotonicity and
+                    // do not fight a range/physical-camera change.
+                    float actual=(Float)getter.invoke(manager);
+                    if(!Float.isFinite(actual)||actual<=0||
+                        actual<Math.min(start,target)-EPS||actual>Math.max(start,target)+EPS){
+                        ramps.remove(manager);if(source!=null)retire(source,"ratio outside ramp");
+                        return;
+                    }
+                    boolean ahead=target>=start?safe<=actual:safe>=actual;
+                    if(ahead){
+                        if(progress<1f)main.postDelayed(this,FRAME_MS);else{
+                            ramps.remove(manager);
+                            if(source!=null)info("V7_DONE id="+source.id+" ratio="+actual);
+                        }
+                        return;
+                    }
+                }
+                replay.set(true);
+                Object accepted=setter.invoke(manager,safe,action);
+                if(source!=null&&progress>=sample*.33f&&progress<1f){
+                    sample++;
+                    info("V7_STEP id="+source.id+" progress="+progress+" sent="+safe+" actual="+getter.invoke(manager)+" accepted="+accepted);
+                }
+                if(source!=null&&progress>=1f)
+                    info("V7_DONE id="+source.id+" ratio="+getter.invoke(manager)+" accepted="+accepted);
 
+            } catch(Throwable t){
+                info("Ramp failed; cancelled: "+t.getClass().getSimpleName());
+                ramps.remove(manager);if(source!=null)source.released=true;return;
+            } finally {replay.remove();}
+            if(progress<1f)main.postDelayed(this,FRAME_MS);
+            else ramps.remove(manager);
         }
-        if(s.startAt<0){
-            s.startAt=SystemClock.uptimeMillis();
-            info("V6_START id="+s.id+" actualDuration="+a.getDuration());
-        }
-        return c.proceed();
-    }
-    private void configure(ValueAnimator a,Session s,String origin){
-        if(s.configured||!s.apply)return;
-        long stock=a.getDuration();
-        if(stock<=0||stock>2000||a.isRunning())return;
-        // Preserve Xiaomi's ratio -> slider coordinate transform, but feed geometrically
-        // spaced ratio keyframes into its own animator. Its own listener still performs
-        // the inverse mapping, direction/range checks and actual zoom submission.
-        float[] points=null;
-        try{
-            Object mapper=mapperField.get(null);
-            if(mapper==null)throw new IllegalStateException("mapping unavailable");
-            points=new float[KEYFRAMES];
-            double logDelta=Math.log(s.to/(double)s.from);
-            float first=(Float)mapRatio.invoke(mapper,s.from),last=(Float)mapRatio.invoke(mapper,s.to);
-            if(!Float.isFinite(first)||!Float.isFinite(last)||first==last)throw new IllegalStateException("degenerate mapping");
-            for(int i=0;i<points.length;i++){
-                float ratio=i==0?s.from:i==points.length-1?s.to:(float)(s.from*Math.exp(logDelta*i/(points.length-1)));
-                float p=(Float)mapRatio.invoke(mapper,ratio);
-                if(!Float.isFinite(p)||p<Math.min(first,last)||p>Math.max(first,last)||
-                    (i>0&&(last>first?p<points[i-1]:p>points[i-1])))throw new IllegalStateException("nonmonotonic mapping");
-                points[i]=p;
-            }
-        }catch(Throwable t){points=null;info("V6_CURVE_FALLBACK id="+s.id+" "+t.getClass().getSimpleName());}
-        TimeInterpolator previous=a.getInterpolator();
-        try{
-            a.setDuration(s.duration);
-            a.setInterpolator(easing);
-            // Last operation; stock listeners remain untouched and use exactly this animator.
-            if(points!=null)a.setFloatValues(points);
-            s.configured=true;
-            info("V6_CONFIG id="+s.id+" source="+origin+" stock="+stock+" duration="+a.getDuration()+" curve="+(points==null?"native":"geometric"));
-        }catch(Throwable t){
-            try{a.setDuration(stock);a.setInterpolator(previous);}catch(Throwable ignored){}
-            info("V6_CONFIG_ERROR id="+s.id+" "+t.getClass().getSimpleName());
-        }
-    }
-    private Object update(XposedInterface.Chain c)throws Throwable{
-        if(!main()||!(c.getArg(0) instanceof ValueAnimator))return c.proceed();
-        ValueAnimator a=(ValueAnimator)c.getArg(0);
-        Session s=sessions.get(a);
-        if(s==null||s.ended)return c.proceed();
-        long now=SystemClock.uptimeMillis();
-        if(s.startAt<0)s.startAt=now;
-        s.frames++;
-        Session previous=frame.get();frame.set(s);
-        try{return c.proceed();}
-        finally{
-            if(previous==null)frame.remove();else frame.set(previous);
-            if(s.lastSample<0||now-s.lastSample>=200){
-                s.lastSample=now;
-                try{info("V6_FRAME id="+s.id+" elapsed="+(now-s.startAt)+" play="+a.getCurrentPlayTime()+" frames="+s.frames+" requests="+s.requests+" value="+s.last+" actual="+s.actual);}
-                catch(Throwable ignored){}
-            }
-        }
-    }
-    private Object observeRequest(XposedInterface.Chain c)throws Throwable{
-        Session s=frame.get();
-        if(s==null||!main()||videoManager==null||!videoManager.isInstance(c.getThisObject()))return c.proceed();
-        float requested=(Float)c.getArg(0);
-        Object result=c.proceed();
-        try{
-            if(s.requests==0)s.first=requested;
-            s.last=requested;s.requests++;
-            if(Boolean.TRUE.equals(result))s.accepted++;
-            s.actual=(Float)getZoom.invoke(c.getThisObject());
-        }catch(Throwable ignored){}
-        return result;
-    }
-    private Object finish(XposedInterface.Chain c,String why)throws Throwable{
-        if(!main()||!(c.getArg(0) instanceof ValueAnimator))return c.proceed();
-        ValueAnimator a=(ValueAnimator)c.getArg(0);
-        Session s=sessions.get(a);
-        try{return c.proceed();}
-        finally{
-            if(s!=null&&!s.ended){
-                s.ended=true;sessions.remove(a);
-                long elapsed=s.startAt<0?-1:SystemClock.uptimeMillis()-s.startAt;
-                info("V6_"+why+" id="+s.id+" elapsed="+elapsed+" frames="+s.frames+" requests="+s.requests+" accepted="+s.accepted+" first="+s.first+" last="+s.last+" actual="+s.actual);
-            }
-        }
-    }
-    private void info(String message){
-        if(lines.incrementAndGet()>MAX_LOG)return;
-        try{Log.w(TAG,message);}catch(Throwable ignored){}
-        try{log(Log.WARN,TAG,message);}catch(Throwable ignored){}
     }
 }
