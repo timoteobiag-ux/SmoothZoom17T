@@ -3,6 +3,7 @@ package dev.smoothzoom.zt;
 import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
@@ -20,7 +21,7 @@ import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
 /**
- * 0.4: retime existing zoom animators, not camera commands.
+ * 0.5: initialize with the final package classloader and retime native animators.
  * Scoped to the main com.android.camera process and exact animator identity.
  * No F0 hook, camera request replay, lens selection, zoom cap, or HAL modification.
  */
@@ -28,9 +29,10 @@ public final class ZoomHook extends XposedModule {
     private static final String TAG = "SmoothZoom17T";
     private static final String CAMERA = "com.android.camera";
     private static final String GROUP = "settings";
-    private static final int MAX_TRACE = 220;
+    private static final int MAX_TRACE = 400;
 
     private final ThreadLocal<Active> active = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> internal = new ThreadLocal<>();
     private final AtomicInteger traceCount = new AtomicInteger();
     private SharedPreferences prefs;
     private String process = "";
@@ -71,16 +73,35 @@ public final class ZoomHook extends XposedModule {
 
     @Override public void onModuleLoaded(ModuleLoadedParam param) {
         process = param.getProcessName();
-        if (CAMERA.equals(process)) {
-            initTrace();
-            info("MODULE_LOADED v0.4-native-beta pid=" + android.os.Process.myPid());
-        }
+        // No hooks or private-file writes here: the application may not yet be ready.
+        info("MODULE_LOADED v0.5-native-beta process=" + process + " pid=" + android.os.Process.myPid());
+    }
+
+    private boolean isMainCamera(PackageLoadedParam param) {
+        if (!CAMERA.equals(param.getPackageName())) return false;
+        ApplicationInfo app = param.getApplicationInfo();
+        String expected = app.processName == null ? CAMERA : app.processName;
+        return param.isFirstPackage() && expected.equals(process);
     }
 
     @Override public void onPackageLoaded(PackageLoadedParam param) {
-        if (!CAMERA.equals(param.getPackageName()) || !CAMERA.equals(process) || installed) return;
+        if (!CAMERA.equals(param.getPackageName())) return;
+        info("PACKAGE_LOADED process=" + process + " first=" + param.isFirstPackage());
+        if (isMainCamera(param)) initTrace(param.getApplicationInfo());
+        if (traceFile != null) info("PACKAGE_LOADED main camera");
+    }
+
+    @Override public void onPackageReady(PackageReadyParam param) {
+        if (!CAMERA.equals(param.getPackageName())) return;
+        if (!isMainCamera(param)) {
+            info("PACKAGE_READY skipped non-main process=" + process);
+            return;
+        }
+        if (installed) return;
         installed = true;
-        ClassLoader loader = param.getDefaultClassLoader();
+        initTrace(param.getApplicationInfo());
+        info("PACKAGE_READY v0.5-native-beta process=" + process + " pid=" + android.os.Process.myPid());
+        ClassLoader loader = param.getClassLoader();
 
         try {
             prefs = getRemotePreferences(GROUP);
@@ -98,7 +119,15 @@ public final class ZoomHook extends XposedModule {
             info("NATIVE_START_READY");
         } catch (Throwable t) {
             info("NATIVE_START_UNAVAILABLE " + t.getClass().getSimpleName());
-            return;
+        }
+        // Independent fallback if stock start calls are optimized/inlined.
+        try {
+            Method setter = ValueAnimator.class.getDeclaredMethod("setDuration", long.class);
+            if (setter.getReturnType() != ValueAnimator.class) throw new IllegalStateException("duration signature");
+            hook(setter).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::onDuration);
+            info("NATIVE_DURATION_READY");
+        } catch (Throwable t) {
+            info("NATIVE_DURATION_UNAVAILABLE " + t.getClass().getSimpleName());
         }
 
         // Older zoom fragments, including continuous process variants.
@@ -152,6 +181,7 @@ public final class ZoomHook extends XposedModule {
         Object owner = chain.getThisObject();
         // No interception of camera worker threads, invalid receivers, or cross-app starts.
         if (owner == null || Looper.myLooper() != Looper.getMainLooper()) return chain.proceed();
+        info("PATH_ENTER " + target.name);
         Active previous = active.get();
         active.set(new Active(target, owner, previous));
         try {
@@ -162,25 +192,44 @@ public final class ZoomHook extends XposedModule {
         }
     }
 
-    private Object onStart(XposedInterface.Chain chain) throws Throwable {
-        Active scope = active.get();
-        Object receiver = chain.getThisObject();
-        if (scope == null || !(receiver instanceof ValueAnimator) ||
-            Looper.myLooper() != Looper.getMainLooper()) return chain.proceed();
-
-        ValueAnimator animator = (ValueAnimator) receiver;
-        Active match = null;
-        for (Active a = scope; a != null; a = a.parent) {
+    private Active findTarget(Object receiver) {
+        if (!(receiver instanceof ValueAnimator) || Looper.myLooper() != Looper.getMainLooper()) return null;
+        for (Active a = active.get(); a != null; a = a.parent) {
             try {
-                if (a.target.matches(a.owner, animator)) {
-                    match = a;
-                    break;
-                }
-            } catch (Throwable ignored) {
-                // A changed or unavailable field is never a reason to alter a different animator.
-            }
+                if (a.target.matches(a.owner, receiver)) return a;
+            } catch (Throwable ignored) {}
         }
+        return null;
+    }
+
+    private Object onDuration(XposedInterface.Chain chain) throws Throwable {
+        if (Boolean.TRUE.equals(internal.get())) return chain.proceed();
+        Active match = findTarget(chain.getThisObject());
         if (match == null) return chain.proceed();
+        ValueAnimator animator = (ValueAnimator) chain.getThisObject();
+        Object argument = chain.getArg(0);
+        if (!(argument instanceof Long)) return chain.proceed();
+        long stock = (Long) argument;
+        if (!enabled() || stock <= 0 || stock > 2000 || animator.isRunning()) {
+            info("DURATION_SKIP path=" + match.target.name + " stock=" + stock + " enabled=" + enabled());
+            return chain.proceed();
+        }
+        long selected = duration();
+        // One original setDuration call, preserving the stock call's return value.
+        Object result = chain.proceed(new Object[]{selected});
+        try {
+            animator.setInterpolator(smooth);
+        } catch (Throwable t) {
+            info("INTERPOLATOR_UNAVAILABLE " + t.getClass().getSimpleName());
+        }
+        info("DURATION_APPLIED path=" + match.target.name + " stock=" + stock + " duration=" + selected);
+        return result;
+    }
+
+    private Object onStart(XposedInterface.Chain chain) throws Throwable {
+        Active match = findTarget(chain.getThisObject());
+        if (match == null) return chain.proceed();
+        ValueAnimator animator = (ValueAnimator) chain.getThisObject();
 
         // Native code can deliberately choose zero-duration transitions. Preserve those
         // as well as unusual timing and in-flight native animation changes.
@@ -197,6 +246,7 @@ public final class ZoomHook extends XposedModule {
                 int selected = duration();
                 original = animator.getInterpolator();
                 configurationStarted = true;
+                internal.set(true);
                 animator.setDuration(selected);
                 animator.setInterpolator(smooth);
                 info("NATIVE_APPLIED path=" + path + " stock=" + stock + " duration=" + selected);
@@ -207,6 +257,8 @@ public final class ZoomHook extends XposedModule {
                 catch (Throwable ignored) {}
             }
             info("NATIVE_ERROR path=" + path + " " + t.getClass().getSimpleName());
+        } finally {
+            internal.remove();
         }
 
         // Always let the STOCK animator start exactly once. Its own listeners, endpoints,
@@ -215,21 +267,22 @@ public final class ZoomHook extends XposedModule {
     }
 
     private boolean enabled() {
-        try { return prefs != null && prefs.getBoolean("enabled_native", false); }
+        try { return prefs != null && prefs.getBoolean("enabled_native_v5", false); }
         catch (Throwable t) { return false; }
     }
 
     private int duration() {
-        try { return ZoomMath.duration(prefs.getInt("duration", 300)); }
-        catch (Throwable t) { return 300; }
+        try { return Math.max(120, Math.min(1200, prefs.getInt("duration_v5", 500))); }
+        catch (Throwable t) { return 500; }
     }
 
     // Small opt-in troubleshooting trace in Camera's own private files directory.
     // Records path names and timing only (no images, audio, camera data or identifiers).
-    private void initTrace() {
+    private void initTrace(ApplicationInfo app) {
+        if (writer != null) return;
         try {
-            int user = android.os.Process.myUid() / 100000;
-            traceFile = new File("/data/user/" + user + "/" + CAMERA + "/files/smoothzoom17t-debug.txt");
+            if (app.dataDir == null) throw new IllegalStateException("camera data directory unavailable");
+            traceFile = new File(new File(app.dataDir, "files"), "smoothzoom17t-debug.txt");
             writer = Executors.newSingleThreadExecutor(task -> {
                 Thread t = new Thread(task, "SmoothZoomTrace");
                 t.setDaemon(true);
@@ -240,7 +293,7 @@ public final class ZoomHook extends XposedModule {
                     File dir = traceFile.getParentFile();
                     if (dir != null && !dir.isDirectory()) dir.mkdirs();
                     try (FileOutputStream out = new FileOutputStream(traceFile, false)) {
-                        out.write("SmoothZoom17T v0.4 native beta\n".getBytes(StandardCharsets.UTF_8));
+                        out.write("SmoothZoom17T v0.5 native beta\n".getBytes(StandardCharsets.UTF_8));
                     }
                 } catch (Throwable t) { Log.w(TAG, "Trace initialization failed", t); }
             });
