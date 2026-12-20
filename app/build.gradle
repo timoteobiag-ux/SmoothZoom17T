@@ -6,8 +6,8 @@ android {
         applicationId 'dev.smoothzoom.zt'
         minSdk 29
         targetSdk 35
-        versionCode 8
-        versionName '0.8-frame-sync-beta'
+        versionCode 9
+        versionName '0.9-preset-strip-beta'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { release { minifyEnabled false } }

@@ -9,6 +9,7 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.view.Choreographer;
+import android.view.View;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
@@ -41,20 +42,23 @@ public final class ZoomHook extends XposedModule {
     private final WeakHashMap<ValueAnimator,Preset> animatorPresets=new WeakHashMap<>();
     private final ThreadLocal<Preset> nativeCallback=new ThreadLocal<>();
     private final ThreadLocal<Preset> constructingPreset=new ThreadLocal<>();
-    private Method nativeEnd;
+    private Method nativeEnd,indexNativeEnd;
     private Choreographer frameClock;
     private Field nativeAnimator,fragmentMode,frameOwner,frameTarget,frameAction,endOwner,endTarget,endAction;
-    private boolean presetReady,managerReady;
+    private Field indexAnimator,indexTagRatio,indexFrameTarget,indexEndOwner,indexEndTarget;
+    private boolean presetReady,indexReady,managerReady;
     private int sequence;
 
     private static final class Preset {
         final int id,action,generation,duration;
         final float target;
+        final boolean index;
         WeakReference<Object> manager,owner;
         Object deferredListener;
         ValueAnimator deferredAnimator;
         boolean claimed,superseded,released,deliveringEnd,terminalDelivered;
-        Preset(int id,float target,int action,int generation,int duration,Object owner){
+        Preset(int id,float target,int action,int generation,int duration,Object owner,boolean index){
+            this.index=index;
             this.id=id;this.target=target;this.action=action;this.generation=generation;
             this.duration=duration;this.owner=new WeakReference<>(owner);
         }
@@ -106,9 +110,17 @@ public final class ZoomHook extends XposedModule {
         try {
             if(managerReady)installPresetHooks(loader);
         } catch(Throwable t) {
-            info("V8_PRESET_UNAVAILABLE "+t.getClass().getSimpleName());
+            info("V9_PRESET_UNAVAILABLE "+t.getClass().getSimpleName());
         }
-        info("V8_READY enabled="+enabled()+" duration="+duration()+" presetHooks="+presetReady);
+        if(managerReady)try{installIndexHooks(loader);}catch(Throwable t){
+            info("V9_INDEX_UNAVAILABLE "+t.getClass().getSimpleName());
+        }
+        if(presetReady||indexReady)try{
+            Class<?> config=Class.forName("B0.d",false,loader);
+            Method configure=checkedMethod(config,"i",void.class,ValueAnimator.class);
+            hook(configure).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::configurePreset);
+        }catch(Throwable t){info("V9_CLOCK_UNAVAILABLE; using completion guard");}
+        info("V9_READY enabled="+enabled()+" duration="+duration()+" presetHooks="+presetReady+" indexHooks="+indexReady);
         if(managerReady)try{
             Method direct=checkedMethod(setter.getDeclaringClass(),"setZoomRatio",void.class,float.class);
             hook(direct).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->{
@@ -116,11 +128,11 @@ public final class ZoomHook extends XposedModule {
                 if(onMain()&&!Boolean.TRUE.equals(replay.get())){
                     Ramp r=ramps.get(c.getThisObject());
                     if(r!=null&&r.source!=null&&r.directChanges++<8)
-                        info("V8_DIRECT_RATIO id="+r.source.id+" requested="+c.getArgs().get(0)+" lastSent="+r.lastSent);
+                        info("V9_DIRECT_RATIO id="+r.source.id+" requested="+c.getArgs().get(0)+" lastSent="+r.lastSent);
                 }
                 return c.proceed();
             });
-        }catch(Throwable t){info("V8_DIRECT_OBSERVER_UNAVAILABLE");}
+        }catch(Throwable t){info("V9_DIRECT_OBSERVER_UNAVAILABLE");}
 
         // These are observation-only. Some builds route video through newer features,
         // so a diagnostic hit alone does not mean that smoothing was applied.
@@ -202,16 +214,39 @@ public final class ZoomHook extends XposedModule {
         nativeEnd=finish;
         Method cancel=checkedMethod(end,"onAnimationCancel",void.class,Animator.class);
         hook(tt).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::presetEntry);
-        hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,false,false));
-        hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,false));
-        hook(cancel).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,true));
+        hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,false,false,false));
+        hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,false,false));
+        hook(cancel).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,true,false));
         presetReady=true;
-        try{
-            Class<?> config=Class.forName("B0.d",false,loader);
-            Method configure=checkedMethod(config,"i",void.class,ValueAnimator.class);
-            hook(configure).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::configurePreset);
-        }catch(Throwable t){info("V8_CLOCK_UNAVAILABLE; using completion guard");}
     }
+    // The visible numbered preset strip is NOT the P4.J animator. On this
+    // camera build ZoomIndexButtonsLayout.onClick calls P4.d.Js(View), which
+    // constructs P4.d.e and delivers frames via P4.a with action 4. The preset
+    // target is the Float in the exact h0.b tag; manual drag never uses Js.
+    private void installIndexHooks(ClassLoader loader)throws Exception{
+        Class<?> d=Class.forName("P4.d",false,loader);
+        Class<?> base=Class.forName("com.android.camera.fragment.h",false,loader);
+        Class<?> frame=Class.forName("P4.a",false,loader);
+        Class<?> end=Class.forName("P4.c",false,loader);
+        Class<?> tag=Class.forName("h0.b",false,loader);
+        fragmentMode=checkedField(base,"mCurrentMode",int.class);
+        indexAnimator=checkedField(d,"e",ValueAnimator.class);
+        indexTagRatio=checkedField(tag,"b",Object.class);
+        indexFrameTarget=checkedField(frame,"b",float.class);
+        indexEndOwner=checkedField(end,"b",d);
+        indexEndTarget=checkedField(end,"a",float.class);
+        Method click=checkedMethod(d,"Js",void.class,View.class);
+        Method update=checkedMethod(frame,"onAnimationUpdate",void.class,ValueAnimator.class);
+        indexNativeEnd=checkedMethod(end,"onAnimationEnd",void.class,Animator.class);
+        Method cancel=checkedMethod(end,"onAnimationCancel",void.class,Animator.class);
+        hook(click).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::indexEntry);
+        hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,false,false,true));
+        hook(indexNativeEnd).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,false,true));
+        hook(cancel).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->presetCallback(c,true,true,true));
+        indexReady=true;
+        info("V9_INDEX_HOOKS_READY P4.d.Js / P4.a / P4.c action=4");
+    }
+    private Field animatorField(Preset p){return p.index?indexAnimator:nativeAnimator;}
     private boolean onMain(){return Looper.myLooper()==Looper.getMainLooper();}
     private boolean knownPreset(float target){
         if(!Float.isFinite(target))return false;
@@ -226,26 +261,53 @@ public final class ZoomHook extends XposedModule {
             mode=fragmentMode.getInt(owner);
             target=(Float)c.getArgs().get(0);action=(Integer)c.getArgs().get(1);
         }catch(Throwable t){return c.proceed();}
-        Preset old=ownerPresets.remove(owner);
-        if(old!=null)retire(old,"new request");
+        return enterPreset(c,owner,mode,target,action,false);
+    }
+    private Object indexEntry(XposedInterface.Chain c)throws Throwable{
+        if(!indexReady||!onMain()||c.getThisObject()==null)return c.proceed();
+        Object owner=c.getThisObject();
+        int mode=-1;Float target=null;
+        try{
+            mode=fragmentMode.getInt(owner);
+            Object arg=c.getArgs().get(0);
+            Object tag=arg instanceof View?((View)arg).getTag():null;
+            if(tag!=null&&indexTagRatio.getDeclaringClass().isInstance(tag)){
+                Object ratio=indexTagRatio.get(tag);
+                if(ratio instanceof Float)target=(Float)ratio;
+            }
+        }catch(Throwable ignored){}
+        if(target==null)return c.proceed();
+        return enterPreset(c,owner,mode,target,4,true);
+    }
+    private Object enterPreset(XposedInterface.Chain c,Object owner,int mode,float target,int action,boolean index)throws Throwable{
+        Preset old=ownerPresets.get(owner);
+        // An index click may be ignored by the stock camera (disabled controls,
+        // invalid mode or busy module). Leave the previous animation intact
+        // until the click actually constructs a new animator.
+        if(!index&&old!=null){ownerPresets.remove(owner);retire(old,"new request");}
         if(!enabled()||mode!=162||!knownPreset(target))return c.proceed();
         Object before=null;
-        try{before=nativeAnimator.get(owner);}catch(Throwable ignored){}
-        Preset p=new Preset(++sequence,target,action,foreignGeneration.get(),duration(),owner);
+        Field field=index?indexAnimator:nativeAnimator;
+        try{before=field.get(owner);}catch(Throwable ignored){}
+        Preset p=new Preset(++sequence,target,action,foreignGeneration.get(),duration(),owner,index);
         ownerPresets.put(owner,p);
-        info("V8_PRESET id="+p.id+" target="+target+" action="+action);
+        info("V9_PRESET id="+p.id+" source="+(index?"INDEX":"TOGGLE")+" target="+target+" action="+action);
         Preset prior=constructingPreset.get();
         constructingPreset.set(p);
         try{return c.proceed();}
         finally{
             if(prior==null)constructingPreset.remove();else constructingPreset.set(prior);
-            // Associate only the exact stock animator assigned to fragment.n. A
+            // Associate only the exact stock animator assigned to the fragment. A
             // synchronous first frame can also associate it via presetCallback.
             try{
-                Object a=nativeAnimator.get(owner);
+                Object a=field.get(owner);
                 if(a instanceof ValueAnimator && a!=before && ownerPresets.get(owner)==p){
                     Preset assigned=animatorPresets.get(a);
                     if(assigned==null||assigned==p)animatorPresets.put((ValueAnimator)a,p);
+                    if(index&&old!=null)retire(old,"new index request");
+                }else if(index&&ownerPresets.get(owner)==p&&!p.claimed){
+                    if(old!=null&&!old.superseded)ownerPresets.put(owner,old);
+                    else ownerPresets.remove(owner);
                 }
             }catch(Throwable ignored){}
         }
@@ -256,17 +318,17 @@ public final class ZoomHook extends XposedModule {
     private Object configurePreset(XposedInterface.Chain c)throws Throwable{
         Object result=c.proceed();
         Preset p=constructingPreset.get();
-        if(!presetReady||p==null||p.superseded||!onMain())return result;
+        if(p==null||p.superseded||!onMain()||(p.index?!indexReady:!presetReady))return result;
         try{
             Object owner=p.owner.get(),arg=c.getArgs().get(0);
-            if(owner!=null&&arg instanceof ValueAnimator&&nativeAnimator.get(owner)==arg){
+            if(owner!=null&&arg instanceof ValueAnimator&&animatorField(p).get(owner)==arg){
                 ValueAnimator a=(ValueAnimator)arg;
                 animatorPresets.put(a,p);
                 long stock=a.getDuration();
                 a.setDuration(p.duration+NATIVE_END_MARGIN_MS);
-                info("V8_NATIVE_CLOCK id="+p.id+" stock="+stock+" aligned="+a.getDuration());
+                info("V9_NATIVE_CLOCK id="+p.id+" stock="+stock+" aligned="+a.getDuration());
             }
-        }catch(Throwable t){info("V8_CLOCK_SKIP "+t.getClass().getSimpleName());}
+        }catch(Throwable t){info("V9_CLOCK_SKIP "+t.getClass().getSimpleName());}
         return result;
     }
     private Ramp ownedRamp(Preset p){
@@ -284,46 +346,53 @@ public final class ZoomHook extends XposedModule {
         Preset prior=nativeCallback.get();
         try{
             Object owner=p.owner.get();
-            if(owner==null||nativeAnimator.get(owner)!=a||fragmentMode.getInt(owner)!=162||p.terminalDelivered)return;
+            if(owner==null||animatorField(p).get(owner)!=a||fragmentMode.getInt(owner)!=162||p.terminalDelivered)return;
             p.deliveringEnd=true;
             // Preserve ownership even if the framework bypasses the hook on
             // reflective calls; the end callback's target must not be replayed.
             nativeCallback.set(p);
-            nativeEnd.invoke(cb,a);
+            (p.index?indexNativeEnd:nativeEnd).invoke(cb,a);
             p.terminalDelivered=true;
-            info("V8_END_RELEASE id="+p.id);
-        }catch(Throwable t){info("V8_END_RELEASE_FAIL id="+p.id+" "+t.getClass().getSimpleName());}
+            info("V9_END_RELEASE id="+p.id);
+        }catch(Throwable t){info("V9_END_RELEASE_FAIL id="+p.id+" "+t.getClass().getSimpleName());}
         finally{
             p.deliveringEnd=false;
             if(prior==null)nativeCallback.remove();else nativeCallback.set(prior);
         }
     }
-    private Object presetCallback(XposedInterface.Chain c,boolean terminal,boolean cancelled)throws Throwable{
-        if(!presetReady||!onMain()||!(c.getArgs().get(0) instanceof ValueAnimator))return c.proceed();
+    private Object presetCallback(XposedInterface.Chain c,boolean terminal,boolean cancelled,boolean index)throws Throwable{
+        if((index?!indexReady:!presetReady)||!onMain()||!(c.getArgs().get(0) instanceof ValueAnimator))return c.proceed();
         ValueAnimator animator=(ValueAnimator)c.getArgs().get(0);
         Preset p=animatorPresets.get(animator);
         if(p==null){
             // First synchronous update may occur before tt returns.
             try{
                 Object cb=c.getThisObject();
-                Object owner=(terminal?endOwner:frameOwner).get(cb);
-                float target=(terminal?endTarget:frameTarget).getFloat(cb);
-                int action=(terminal?endAction:frameAction).getInt(cb);
-                Preset found=ownerPresets.get(owner);
-                if(found!=null&&nativeAnimator.get(owner)==animator&&
+                // P4.a has no owning fragment field. Only accept the active
+                // construction context + exact animator and target, never a
+                // matching numeric zoom value by itself.
+                Preset building=constructingPreset.get();
+                Object owner=index?(terminal?indexEndOwner.get(cb):
+                    (building!=null&&building.index?building.owner.get():null)):
+                    (terminal?endOwner:frameOwner).get(cb);
+                float target=(index?(terminal?indexEndTarget:indexFrameTarget):
+                    (terminal?endTarget:frameTarget)).getFloat(cb);
+                int action=index?4:(terminal?endAction:frameAction).getInt(cb);
+                Preset found=owner==null?null:ownerPresets.get(owner);
+                if(found!=null&&found.index==index&&animatorField(found).get(owner)==animator&&
                     Math.abs(target-found.target)<=EPS&&action==found.action){
                     p=found;animatorPresets.put(animator,p);
                 }
             }catch(Throwable ignored){}
         }
-        if(p==null)return c.proceed();
+        if(p==null||p.index!=index)return c.proceed();
         if(terminal){
             // Stale listeners reference owner.n, not the Animator parameter,
             // and must not remove a newer preset's listeners or reset its state.
             try{
-                Object owner=endOwner.get(c.getThisObject());
-                if(owner!=null&&nativeAnimator.get(owner)!=animator){
-                    info("V8_STALE_END id="+p.id);
+                Object owner=(index?indexEndOwner:endOwner).get(c.getThisObject());
+                if(owner!=null&&animatorField(p).get(owner)!=animator){
+                    info("V9_STALE_END id="+p.id);
                     return null;
                 }
             }catch(Throwable ignored){}
@@ -333,7 +402,7 @@ public final class ZoomHook extends XposedModule {
                 retire(p,"native cancel");
             }else if(!p.deliveringEnd&&ownedRamp(p)!=null&&enabled()){
                 p.deferredListener=c.getThisObject();p.deferredAnimator=animator;
-                info("V8_END_DEFER id="+p.id);
+                info("V9_END_DEFER id="+p.id);
                 return null;
             }
         }
@@ -352,7 +421,7 @@ public final class ZoomHook extends XposedModule {
         Ramp r=m==null?null:ramps.get(m);
         if(r!=null&&r.source==p){
             r.cancel();ramps.remove(m);
-            info("V8_YIELD id="+p.id+" reason="+why);
+            info("V9_YIELD id="+p.id+" reason="+why);
         }
         // Complete cleanup before processing a new user gesture, never after it.
         if(m!=null&&alive(m)&&enabled())flushEnd(p);
@@ -377,7 +446,7 @@ public final class ZoomHook extends XposedModule {
         nativeUntil.remove(manager);
         if(Math.abs(target-current)<=EPS){
             p.claimed=true;p.manager=new WeakReference<>(manager);
-            info("V8_ALREADY_TARGET id="+p.id+" ratio="+current);
+            info("V9_ALREADY_TARGET id="+p.id+" ratio="+current);
             return Boolean.TRUE;
         }
         Ramp ramp=new Ramp(manager,current,target,action,p.duration,true,p);
@@ -387,7 +456,7 @@ public final class ZoomHook extends XposedModule {
         }
         p.manager=new WeakReference<>(manager);
         p.claimed=true;
-        info("V8_RAMP id="+p.id+" from="+current+" to="+target+" duration="+ramp.duration);
+        info("V9_RAMP id="+p.id+" source="+(p.index?"INDEX":"TOGGLE")+" from="+current+" to="+target+" duration="+ramp.duration);
         return Boolean.TRUE;
     }
     private Object onZoom(XposedInterface.Chain chain) throws Throwable {
@@ -427,15 +496,15 @@ public final class ZoomHook extends XposedModule {
             // out-of-range requests and new verified preset taps still win.
             if(previous!=null&&previous.source!=null&&!previous.cancelled&&
                 previous.generation==foreignGeneration.get()&&action==previous.action&&
-                (action==0||action==25)&&Float.isFinite(requested)&&
+                (action==0||action==25||(previous.source.index&&action==4))&&Float.isFinite(requested)&&
                 requested>=Math.min(previous.start,previous.target)-EPS&&
                 requested<=Math.max(previous.start,previous.target)+EPS){
-                if(previous.duplicates++<4)info("V8_DUPLICATE id="+previous.source.id+" requested="+requested+" action="+action);
+                if(previous.duplicates++<4)info("V9_DUPLICATE id="+previous.source.id+" requested="+requested+" action="+action);
                 return Boolean.TRUE;
             }
             // Manual input / other native sources keep the v0.7 handoff path.
             if(previous!=null&&previous.source!=null){
-                info("V8_EXTERNAL id="+previous.source.id+" requested="+requested+" action="+action);
+                info("V9_EXTERNAL id="+previous.source.id+" requested="+requested+" action="+action);
                 retire(previous.source,"external zoom input");
                 previous=null;
             }
@@ -549,7 +618,7 @@ public final class ZoomHook extends XposedModule {
                     }
                     boolean up=target>=start;
                     if((up&&actual<lastObserved-EPS)||(!up&&actual>lastObserved+EPS)){
-                        if(source!=null&&reversals++<8)info("V8_RATIO_REVERSE id="+source.id+
+                        if(source!=null&&reversals++<8)info("V9_RATIO_REVERSE id="+source.id+
                             " previous="+lastObserved+" actual="+actual+" lastSent="+lastSent);
                     }
                     lastObserved=actual;
@@ -572,7 +641,7 @@ public final class ZoomHook extends XposedModule {
                         if(progress<1f){
                             if(!schedule()){if(source!=null)source.released=true;complete(manager);}
                         }else{
-                            if(source!=null)info("V8_DONE id="+source.id+" ratio="+actual+" frames="+frames+
+                            if(source!=null)info("V9_DONE id="+source.id+" ratio="+actual+" frames="+frames+
                                 " skipped="+skipped+" reversals="+reversals);
                             complete(manager);
                         }
@@ -585,17 +654,17 @@ public final class ZoomHook extends XposedModule {
                 if(source!=null){
                     float after=(Float)getter.invoke(manager);
                     if((target>=start&&after<lastObserved-EPS)||(target<start&&after>lastObserved+EPS)){
-                        if(reversals++<8)info("V8_RATIO_REVERSE id="+source.id+
+                        if(reversals++<8)info("V9_RATIO_REVERSE id="+source.id+
                             " before="+lastObserved+" after="+after+" sent="+safe);
                     }
                     lastObserved=after;
                 }
                 if(source!=null&&progress>=sample*.25f&&progress<1f){
                     sample++;
-                    info("V8_STEP id="+source.id+" progress="+progress+" sent="+safe+" actual="+getter.invoke(manager)+" accepted="+accepted);
+                    info("V9_STEP id="+source.id+" progress="+progress+" sent="+safe+" actual="+getter.invoke(manager)+" accepted="+accepted);
                 }
                 if(source!=null&&progress>=1f)
-                    info("V8_DONE id="+source.id+" ratio="+getter.invoke(manager)+" accepted="+accepted+
+                    info("V9_DONE id="+source.id+" ratio="+getter.invoke(manager)+" accepted="+accepted+
                         " frames="+frames+" skipped="+skipped+" reversals="+reversals);
 
             } catch(Throwable t){
