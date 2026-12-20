@@ -27,6 +27,9 @@ public final class ZoomHook extends XposedModule {
     private static final float EPS=0.002f;
     private final ThreadLocal<Boolean> replay=ThreadLocal.withInitial(()->false);
     private final WeakHashMap<Object,Ramp> ramps=new WeakHashMap<>();
+    // Main-thread only; temporarily yield to a native stream rather than fight it.
+    private final WeakHashMap<Object,Long> nativeUntil=new WeakHashMap<>();
+    private final AtomicInteger foreignGeneration=new AtomicInteger();
     private final AtomicInteger legacyCalls=new AtomicInteger();
     private final AtomicInteger rampCalls=new AtomicInteger();
     private Handler main;
@@ -78,7 +81,8 @@ public final class ZoomHook extends XposedModule {
         catch (Throwable t) { info("Optional newer-path type unavailable."); }
     }
     private void info(String message) {
-        try { log(Log.INFO,TAG,message); } catch (Throwable ignored) { Log.i(TAG,message); }
+        Log.i(TAG,message);
+        try { log(Log.INFO,TAG,message); } catch (Throwable ignored) {}
     }
     private void observe(ClassLoader loader,String cls,String name,Class<?>... types) {
         try {
@@ -122,30 +126,59 @@ public final class ZoomHook extends XposedModule {
         if (Boolean.TRUE.equals(replay.get())) return chain.proceed();
         Object manager=chain.getThisObject();
         if (manager==null || videoManager==null || !videoManager.isInstance(manager)) return chain.proceed();
-        if (legacyCalls.incrementAndGet()<=16) info("VIDEO_ZOOM: target="+chain.getArgs().get(0)+
+        if (legacyCalls.incrementAndGet()<=60) info("VIDEO_ZOOM: target="+chain.getArgs().get(0)+
             " action="+chain.getArgs().get(1)+" main="+(Looper.myLooper()==Looper.getMainLooper()));
-        // No cross-thread interception; avoid holding or delaying camera worker threads.
-        if (Looper.myLooper()!=Looper.getMainLooper()) return chain.proceed();
+        // A native request on another thread wins over queued animation frames.
+        if (Looper.myLooper()!=Looper.getMainLooper()) {
+            foreignGeneration.incrementAndGet();
+            return chain.proceed();
+        }
         Ramp previous=ramps.get(manager);
-        if (previous!=null) previous.cancel();
-        if (!enabled() || !alive(manager)) return chain.proceed();
+        if (!enabled() || !alive(manager)) {
+            if (previous!=null) { previous.cancel(); ramps.remove(manager); }
+            nativeUntil.remove(manager);
+            return chain.proceed();
+        }
         try {
             float requested=(Float)chain.getArgs().get(0);
             int action=(Integer)chain.getArgs().get(1);
             Float target=safeTarget(manager,requested);
             float now=(Float)getter.invoke(manager);
-            if (target!=null && Float.isFinite(now) && Math.abs(target-now)>EPS) {
-                Ramp ramp=new Ramp(manager,now,target,action,duration());
-                ramps.put(manager,ramp);
-                if (main.post(ramp)) {
-                    if (rampCalls.incrementAndGet()<=20) info("RAMP: "+now+" → "+target+" in "+ramp.duration+" ms");
-                    // F0 returns boolean. A queued change is reported as accepted; replay
-                    // still passes through the stock validation and device-alive checks.
-                    return Boolean.TRUE;
+            boolean preset=ZoomMath.isPreset(requested);
+            long clock=SystemClock.uptimeMillis();
+            boolean previousLive=previous!=null && !previous.cancelled &&
+                previous.generation==foreignGeneration.get();
+            // A repeated preset must not restart an animation from a stale zoom value.
+            if (previousLive && previous.preset && preset && target!=null &&
+                Math.abs(previous.target-target)<=EPS && previous.action==action) {
+                return Boolean.TRUE;
+            }
+            // A stream of intermediate updates (or user dragging) supersedes our preset.
+            // Keep passing through until the stream has been quiet for 120 ms.
+            Long until=nativeUntil.get(manager);
+            if ((previousLive && previous.preset && !preset) ||
+                (until!=null && clock<until)) {
+                if (previous!=null) { previous.cancel(); ramps.remove(manager); }
+                nativeUntil.put(manager,clock+120L);
+                if (previousLive) info("NATIVE_HANDOFF: target="+requested+" action="+action);
+            } else {
+                nativeUntil.remove(manager);
+                if (previous!=null) { previous.cancel(); ramps.remove(manager); }
+                if (target!=null && Float.isFinite(now) && now>0 && Math.abs(target-now)>EPS) {
+                    Ramp ramp=new Ramp(manager,now,target,action,duration(),preset);
+                    ramps.put(manager,ramp);
+                    // Avoid sending the old zoom ratio again right after a preset tap.
+                    boolean queued=preset?main.postDelayed(ramp,FRAME_MS):main.post(ramp);
+                    if (queued) {
+                        if (rampCalls.incrementAndGet()<=40) info("RAMP: "+now+" -> "+target+
+                            " in "+ramp.duration+" ms preset="+preset+" action="+action);
+                        return Boolean.TRUE;
+                    }
+                    ramps.remove(manager);
                 }
-                ramps.remove(manager);
             }
         } catch (Throwable t) {
+            if (previous!=null) { previous.cancel(); ramps.remove(manager); }
             info("Ramp skipped: "+t.getClass().getSimpleName());
         }
         return chain.proceed();
@@ -153,21 +186,23 @@ public final class ZoomHook extends XposedModule {
     private final class Ramp implements Runnable {
         final WeakReference<Object> reference;
         final float start,target;
-        final int action,duration;
+        final int action,duration,generation;
+        final boolean preset;
         final long began=SystemClock.uptimeMillis();
         boolean cancelled;
-        Ramp(Object manager,float start,float target,int action,int duration) {
+        Ramp(Object manager,float start,float target,int action,int duration,boolean preset) {
             reference=new WeakReference<>(manager);
             this.start=start; this.target=target; this.action=action; this.duration=duration;
+            this.preset=preset; this.generation=foreignGeneration.get();
         }
         void cancel(){cancelled=true; main.removeCallbacks(this);}
         @Override public void run(){
             Object manager=reference.get();
             if(cancelled || manager==null || ramps.get(manager)!=this) return;
-            if(!enabled()||!alive(manager)){ramps.remove(manager);return;}
+            if(generation!=foreignGeneration.get() || !enabled() || !alive(manager)){ramps.remove(manager);return;}
             float progress=Math.min(1f,(SystemClock.uptimeMillis()-began)/(float)duration);
             try{
-                float value=ZoomMath.interpolate(start,target,progress);
+                float value=preset?ZoomMath.interpolatePreset(start,target,progress):ZoomMath.interpolate(start,target,progress);
                 Float safe=safeTarget(manager,value);
                 if(safe==null){ramps.remove(manager);return;}
                 replay.set(true);

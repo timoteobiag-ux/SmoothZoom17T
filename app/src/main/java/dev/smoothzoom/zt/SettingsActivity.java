@@ -38,7 +38,7 @@ public final class SettingsActivity extends Activity {
         column.setPadding(dp(24),dp(48),dp(24),dp(28));column.setBackgroundColor(Color.rgb(241,247,247));
         scroll.addView(column);setContentView(scroll);
         TextView title=text("SmoothZoom 17T",30,ink);column.addView(title);
-        TextView subtitle=text("Camera 6.7.000480.0 · experimental",14,accent);column.addView(subtitle);
+        TextView subtitle=text("Camera 6.7.000480.0 · v0.2 beta",14,accent);column.addView(subtitle);
         status=text("Waiting for Vector framework…",16,ink);status.setPadding(0,dp(28),0,dp(12));column.addView(status);
         enable=new Switch(this);enable.setText("Smooth video zoom");enable.setTextSize(19);enable.setTextColor(ink);
         enable.setEnabled(false);column.addView(enable);
