@@ -27,5 +27,15 @@ public final class ZoomMath {
         return clamp((float)Math.exp(Math.log(from)+(Math.log(to)-Math.log(from))*smooth),
                      Math.min(from,to),Math.max(from,to));
     }
+    // Requested fast-to-slow curve for the native mapped zoom position.
+    // No overshoot: f(0)=0, f(1)=1 and the derivative is nonnegative.
+    public static float presetEaseOut(float fraction) {
+        if (!Float.isFinite(fraction)) return 0f;
+        float t=clamp(fraction,0f,1f);
+        if(t<=0f)return 0f;
+        if(t>=1f)return 1f;
+        double remaining=1.0-t;
+        return (float)(1.0-remaining*remaining*remaining);
+    }
     public static int duration(int value) { return Math.max(120, Math.min(500,value)); }
 }
