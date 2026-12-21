@@ -3,9 +3,9 @@ package dev.smoothzoom.zt;
 /** Pure normalized preset interpolation; no camera APIs or manual zoom state. */
 public final class PresetRamp {
     private PresetRamp() {}
-    public static final int CINEMATIC=0,NATURAL=1,SNAPPY=2,SLOW=3,CUSTOM=4,LINEAR=5,PERCEPTUAL=6,SILKY=7;
-    public static final String[] LABELS={"Cinematic","Natural","Snappy","Ease-in","Custom Bézier","Linear","Perceptual","Silky"};
-    public static final String[] KEYS={"cinematic","natural","snappy","ease-in","custom-bezier","linear","perceptual","silky"};
+    public static final int CINEMATIC=0,NATURAL=1,SNAPPY=2,SLOW=3,CUSTOM=4,LINEAR=5,PERCEPTUAL=6,SILKY=7,FLUID=8,PRECISION=9;
+    public static final String[] LABELS={"Cinematic","Natural","Snappy","Ease-in","Custom Bézier","Linear","Perceptual","Silky","Fluid (Vivo-inspired)","Precision (Huawei-inspired)"};
+    public static final String[] KEYS={"cinematic","natural","snappy","ease-in","custom-bezier","linear","perceptual","silky","fluid","precision"};
     public static final String IN="ramp_v13_in_", OUT="ramp_v13_out_", SEPARATE="ramp_v13_separate", ADAPTIVE="ramp_v13_adaptive";
     public static final int[] DEFAULT_POINTS={333,1000,667,1000};
     private static int bound(int n){return Math.max(0,Math.min(1000,n));}
@@ -25,7 +25,7 @@ public final class PresetRamp {
         }
         public String label(){return LABELS[profile];}
         public String key(){return KEYS[profile];}
-        public boolean perceptual(){return profile==PERCEPTUAL||profile==SILKY;}
+        public boolean perceptual(){return profile==PERCEPTUAL||profile==SILKY||profile==FLUID||profile==PRECISION;}
         /** Preview of the intended magnification, not a measured camera image. */
         public float previewRatio(float from,float to,float fraction){
             float progress=evaluate(fraction);
@@ -47,6 +47,10 @@ public final class PresetRamp {
                 case PERCEPTUAL:return (float)(t*t*t*(35+t*(-105+t*(126+t*(-70+15*t)))));
                 // Quintic smootherstep: zero velocity and acceleration at both ends.
                 case SILKY:return (float)(t*t*t*(10+t*(-15+6*t)));
+                // Original normalized shapes, not OEM algorithms. Beta(3,4) and
+                // beta(2,4): soft start, earlier peak and a controlled tail.
+                case FLUID:return (float)(t*t*t*(20+t*(-45+t*(36-10*t))));
+                case PRECISION:return (float)(t*t*(10+t*(-20+t*(15-4*t))));
                 case CUSTOM:
                     // Time is the X coordinate of a cubic Bézier, not its parameter.
                     // Binary inversion is stable even with zero endpoint derivatives.

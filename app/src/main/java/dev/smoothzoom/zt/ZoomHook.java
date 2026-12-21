@@ -5,6 +5,7 @@ import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.SharedPreferences;
 import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
@@ -22,8 +23,10 @@ import java.lang.reflect.Method;
 import java.util.WeakHashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
@@ -31,7 +34,7 @@ import io.github.libxposed.api.XposedModule;
  * Independently authored module for Camera 6.7.000480.0.
  * Presets: change the camera's own animator before start; never replay its
  * frames, replace its listeners, defer its end callback or force lens switches.
- * For matching video preset starts only, neutralize Xiaomi's positive fixed
+ * For matching enabled preset starts only, neutralize Xiaomi's positive fixed
  * SAT target hint using the same zero value its end/cancel callbacks write.
  * Keep all native intermediate requests, ratio conversion and cleanup intact.
  * Read-only diagnostics distinguish manager, request and capture-result data.
@@ -40,7 +43,7 @@ import io.github.libxposed.api.XposedModule;
  */
 public final class ZoomHook extends XposedModule {
     private static final String TAG="SmoothZoom17T", CAMERA="com.android.camera";
-    private static final int VIDEO_MODE=162;
+    private static final int VIDEO_MODE=162, PHOTO_MODE=163;
     private static final float EPS=.002f;
     private static final int SLIDER_ACTION=3; // observed continuous slider action on Camera 6.7.000480.0
     private static final long MANUAL_BACKOFF_MS=160L;
@@ -53,7 +56,7 @@ public final class ZoomHook extends XposedModule {
     private final ThreadLocal<NativeRun> hintWriting=new ThreadLocal<>();
     // Worker/capture callbacks can only READ this short-lived trace (no camera state writes).
     private volatile Trace trace;
-    // All maps below are confined to the camera's main thread.
+    // All weak maps below are confined to the camera's main thread.
     private final WeakHashMap<ValueAnimator,NativeRun> nativeRuns=new WeakHashMap<>();
     private final WeakHashMap<Object,ManualFollow> manualRamps=new WeakHashMap<>();
     private final WeakHashMap<Object,Long> manualStockUntil=new WeakHashMap<>();
@@ -65,12 +68,26 @@ public final class ZoomHook extends XposedModule {
     private Method splineAt;
     private boolean perceptualReady;
     private Field managerOwner,fragmentMode,indexAnimator,toggleAnimator,indexTagRatio;
-    private Class<?> videoManager;
+    private Class<?> videoManager,photoManager,photoModule;
+    private Method photoSetter,moduleIndex,moduleBusy,fragmentModule,moduleCameraManager,cameraCaps;
+    private Field moduleZoomManager,characteristics;
+    private boolean photoReady;
+    // Motion state confined to main thread; result-derived timing hints are atomic.
+    private RecentMotion recent;
+    private final AtomicReferenceArray<LensObservation> observedLens=new AtomicReferenceArray<>(4);
+    private static final class RecentMotion {
+        final WeakReference<Object> owner;final int mode;final float actual,velocity;final long time;
+        RecentMotion(NativeRun r){owner=r.owner;mode=r.mode;actual=r.lastActual;velocity=r.velocity;time=r.lastFrameAt;}
+    }
+    private static final class LensObservation {
+        final float before,after;final long at;
+        LensObservation(float before,float after,long at){this.before=before;this.after=after;this.at=at;}
+    }
     private boolean installed,managerReady,configReady,indexReady,toggleReady,manualHookReady;
     private boolean hintHookReady,indexHintReady,toggleHintReady;
     private boolean requestTraceReady,resultTraceReady,targetTraceReady;
     private int sequence,manualLogs;
-    private long lastManualFallbackLog=-10000L;
+    private long lastManualFallbackLog=-10000L,lastPhotoSkip=-10000L;
     private String process="";
 
     private static final class Entry {
@@ -79,6 +96,7 @@ public final class ZoomHook extends XposedModule {
         final float target;
         final int action;
         final boolean index;
+        int mode;
         ValueAnimator factoryAnimator;
         float factoryFrom=Float.NaN,factoryTo=Float.NaN;
         Entry(Object owner,Object oldAnimator,Field field,float target,int action,boolean index){
@@ -87,8 +105,11 @@ public final class ZoomHook extends XposedModule {
         }
     }
     private static final class NativeRun {
-        final int id,action,duration;
-        final float target;
+        final int id,action,duration,mode;
+        final WeakReference<Object> owner;
+        float velocity=Float.NaN;long lastFrameAt;
+        final float target,from;
+        final boolean learnLens;
         final long began=SystemClock.uptimeMillis();
         final String source;
         final boolean modified;
@@ -96,20 +117,23 @@ public final class ZoomHook extends XposedModule {
         final boolean bypass;
         float lastRequested=Float.NaN,lastActual=Float.NaN;
         int direction,frames,requestedReversals,actualReversals,rejected,nextSample;
-        NativeRun(int id,Entry e,int duration,boolean modified,boolean bypass){
-            this.id=id;this.action=e.action;this.target=e.target;this.duration=duration;
+        NativeRun(int id,Entry e,int duration,boolean modified,boolean bypass,boolean learnLens){
+            this.id=id;this.action=e.action;this.target=e.target;this.duration=duration;this.mode=e.mode;this.owner=new WeakReference<>(e.owner);this.from=e.factoryFrom;this.learnLens=learnLens;
             this.source=e.index?"INDEX":"TOGGLE";this.modified=modified;this.bypass=bypass;
         }
     }
 
     private static final class Trace {
-        final int id;
+        final int id,mode;
+        final float target,from;
+        final long learnUntil;volatile boolean learning;
+        String physicalId;float physicalRatio=Float.NaN;long physicalAt;
         final long started,expires;
         final AtomicLong targetLog=new AtomicLong(Long.MIN_VALUE/2);
         final AtomicLong requestLog=new AtomicLong(Long.MIN_VALUE/2);
         final AtomicLong resultLog=new AtomicLong(Long.MIN_VALUE/2);
         Trace(NativeRun r){
-            id=r.id;started=SystemClock.uptimeMillis();expires=started+r.duration+1000L;
+            id=r.id;mode=r.mode;target=r.target;from=r.from;started=SystemClock.uptimeMillis();expires=started+r.duration+1000L;learnUntil=started+r.duration+100L;learning=r.learnLens;
         }
         boolean sample(AtomicLong clock,long now,long interval){
             long old=clock.get();
@@ -161,11 +185,95 @@ public final class ZoomHook extends XposedModule {
         }catch(Throwable t){info("V11_MANUAL_UNAVAILABLE "+t.getClass().getSimpleName());}
         // The target preference is shared with other camera modes. Only a
         // recognized start consumer may authorize replacing its positive value.
+        if(indexReady&&managerReady)installPhoto(loader);
         if(indexReady&&managerReady)installTargetHint(loader);
         if(indexReady&&managerReady)installDiagnostics(loader);
         if(indexReady&&managerReady)installPerceptual(loader);
-        info("V15_MANUAL_READY installed="+manualHookReady+" smoothing="+manualSmooth()+" response="+manualResponse()+" sliderAction="+SLIDER_ACTION+" minInterval="+ManualTracking.MIN_INTERVAL_MS);
+        info("V16_PHOTO_READY installed="+photoReady+" enabled="+photoEnabled());
+        info("V16_MANUAL_READY installed="+manualHookReady+" smoothing="+manualSmooth()+" response="+manualResponse()+" sliderAction="+SLIDER_ACTION+" minInterval="+ManualTracking.MIN_INTERVAL_MS);
         info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=v14-configurable perceptualMapper="+perceptualReady+" directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
+    }
+    private void installPhoto(ClassLoader loader){
+        try{
+            Class<?> base=Class.forName("r9.e",false,loader);
+            photoManager=Class.forName("s9.s",false,loader);
+            photoModule=Class.forName("com.android.camera.module.Camera2Module",false,loader);
+            if(!base.isAssignableFrom(photoManager))throw new IllegalStateException("photo hierarchy");
+            Class<?> module=Class.forName("com.android.camera.module.b0",false,loader);
+            Class<?> owner=Class.forName("com.android.camera.module.w",false,loader);
+            Class<?> cameraManager=Class.forName("t6.j",false,loader),caps=Class.forName("u9.b",false,loader);
+            moduleIndex=checkedMethod(module,"getModuleIndex",int.class);
+            moduleBusy=checkedMethod(module,"isDoingAction",boolean.class);
+            moduleCameraManager=checkedMethod(owner,"getCameraManager",cameraManager);
+            cameraCaps=checkedMethod(cameraManager,"b",caps);
+            characteristics=checkedField(caps,"d",CameraCharacteristics.class);
+            moduleZoomManager=checkedField(owner,"mZoomManager",Class.forName("q9.a",false,loader));
+            fragmentModule=checkedMethod(Class.forName("com.android.camera.fragment.h",false,loader),"getBaseModule",Optional.class);
+            photoSetter=checkedMethod(photoManager,"F0",boolean.class,float.class,int.class);
+            // Photo overrides F0; the original override calls r9.e.F0. Hook it
+            // exactly once (the base hook continues to accept only video).
+            hook(photoSetter).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::onPhotoZoom);
+            Method capture=checkedMethod(photoModule,"startNormalCapture",boolean.class,int.class);
+            hook(capture).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->{
+                if(onMain())stopPhotoManual();else foreignGeneration.incrementAndGet();
+                return c.proceed();
+            });
+            photoReady=true;
+        }catch(Throwable t){info("V16_PHOTO_UNAVAILABLE "+t.getClass().getSimpleName());}
+    }
+    private void stopPhotoManual(){
+        Iterator<Map.Entry<Object,ManualFollow>> it=manualRamps.entrySet().iterator();
+        while(it.hasNext()){
+            Map.Entry<Object,ManualFollow> e=it.next();
+            if(isPhotoManager(e.getKey())){e.getValue().cancel("photo_capture");it.remove();}
+        }
+    }
+    private boolean isPhotoManager(Object m){return photoManager!=null&&photoManager.isInstance(m);}
+    private boolean rearModule(Object owner){
+        try{
+            Object cm=moduleCameraManager.invoke(owner),cap=cameraCaps.invoke(cm);
+            CameraCharacteristics cc=(CameraCharacteristics)characteristics.get(cap);
+            return cc!=null&&Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(cc.get(CameraCharacteristics.LENS_FACING));
+        }catch(Throwable ignored){return false;}
+    }
+    private boolean rearFragment(Object owner){
+        try{return rearModule(((Optional<?>)fragmentModule.invoke(owner)).orElse(null));}catch(Throwable ignored){return false;}
+    }
+    private boolean photoSkip(String reason){
+        long now=SystemClock.uptimeMillis();
+        if(now-lastPhotoSkip>=1500L){lastPhotoSkip=now;info("V16_PHOTO_SKIP reason="+reason);}
+        return false;
+    }
+    private boolean photoOwner(Object owner){
+        if(!photoReady||!photoEnabled())return false;
+        try{
+            if(owner==null||!photoModule.isInstance(owner))return photoSkip("owner");
+            if(!Integer.valueOf(PHOTO_MODE).equals(moduleIndex.invoke(owner)))return false;
+            if(!Boolean.TRUE.equals(isAlive.invoke(owner)))return photoSkip("inactive");
+            if(Boolean.TRUE.equals(moduleBusy.invoke(owner)))return photoSkip("capture_or_busy");
+            return rearModule(owner)||photoSkip("rear_capability_unavailable");
+        }catch(Throwable ignored){return photoSkip("guard_unavailable");}
+    }
+    private boolean photoEligible(Object manager){
+        try{return isPhotoManager(manager)&&photoOwner(((WeakReference<?>)managerOwner.get(manager)).get());}
+        catch(Throwable ignored){return false;}
+    }
+    private Object photoFragmentManager(Object fragment){
+        try{
+            if(!photoReady||!photoEnabled()||!photoPreset())return null;
+            Object owner=((Optional<?>)fragmentModule.invoke(fragment)).orElse(null);
+            if(!photoOwner(owner))return null;
+            Object m=moduleZoomManager.get(owner);
+            if(!isPhotoManager(m)){photoSkip("manager_unavailable");return null;}return m;
+        }catch(Throwable ignored){return null;}
+    }
+    private boolean anyEnabled(){return enabled()||(photoReady&&photoEnabled());}
+    private boolean modeEnabled(int mode){return mode==VIDEO_MODE?enabled():mode==PHOTO_MODE&&photoReady&&photoEnabled()&&photoPreset();}
+    private boolean presetOwner(Object owner,int mode){return mode==VIDEO_MODE?enabled():mode==PHOTO_MODE&&photoFragmentManager(owner)!=null;}
+    private boolean photoTarget(Entry e){
+        try{Object m=photoFragmentManager(e.owner);Float clamped=m==null?null:safeTarget(m,e.target);
+            return clamped!=null&&ManualTracking.valid(e.target)&&Math.abs(clamped-e.target)<=EPS;}
+        catch(Throwable ignored){return false;}
     }
     private void installPerceptual(ClassLoader loader){
         try{
@@ -273,11 +381,11 @@ public final class ZoomHook extends XposedModule {
     }
     private Object nativeStart(XposedInterface.Chain c,boolean index)throws Throwable{
         NativeRun r=null;
-        if(onMain()&&enabled()){
+        if(onMain()&&anyEnabled()){
             Object a=c.getArgs().get(0);
             if(a instanceof ValueAnimator)r=nativeRuns.get(a);
         }
-        if(r==null||!r.modified||index!=r.source.equals("INDEX"))return c.proceed();
+        if(r==null||!r.modified||!modeEnabled(r.mode)||index!=r.source.equals("INDEX"))return c.proceed();
         NativeRun old=presetStarting.get();
         presetStarting.set(r);
         trace=new Trace(r);
@@ -289,9 +397,9 @@ public final class ZoomHook extends XposedModule {
         boolean eligible=false;
         try{
             Object manager=c.getArgs().get(0);
-            eligible=r!=null&&r.modified&&onMain()&&enabled()&&hintHookReady
+            eligible=r!=null&&r.modified&&onMain()&&modeEnabled(r.mode)&&hintHookReady
                 &&(index?indexHintReady:toggleHintReady)&&index==r.source.equals("INDEX")
-                &&videoManager.isInstance(manager)&&alive(manager)
+                &&(r.mode==VIDEO_MODE?videoManager.isInstance(manager)&&alive(manager):photoEligible(manager))
                 &&Math.abs(target.getFloat(c.getThisObject())-r.target)<=EPS;
         }catch(Throwable ignored){}
         if(!eligible)return c.proceed();
@@ -309,7 +417,7 @@ public final class ZoomHook extends XposedModule {
         // zoom ratio to zero, skip a lifecycle callback, or write any vendor
         // key directly. Let stock code send the neutral hint to the HAL.
         if(!Float.isFinite(mapped)||mapped<=0)return c.proceed();
-        if(!r.bypass||!enabled()||!directPreset()){
+        if(!r.bypass||!modeEnabled(r.mode)||!directPreset()){
             info("V11_TARGET_HINT id="+r.id+" mapped="+mapped+" forwarded="+mapped+" direct=false");
             return c.proceed();
         }
@@ -370,24 +478,43 @@ public final class ZoomHook extends XposedModule {
                 if(t!=null&&t.sample(t.resultLog,now,75))try{
                     CaptureRequest request=(CaptureRequest)c.getArgs().get(1);
                     TotalCaptureResult result=(TotalCaptureResult)c.getArgs().get(2);
-                    if(request!=null&&result!=null)info("V11_RESULT id="+t.id+" elapsed="+(now-t.started)
+                    if(request!=null&&result!=null){observeLens(t,result,now);info("V11_RESULT id="+t.id+" elapsed="+(now-t.started)
                         +" frame="+result.getFrameNumber()+" requestRatio="+request.get(CaptureRequest.CONTROL_ZOOM_RATIO)
                         +" resultRatio="+result.get(CaptureResult.CONTROL_ZOOM_RATIO)
-                        +" crop="+cropSize(result.get(CaptureResult.SCALER_CROP_REGION)));
+                        +" crop="+cropSize(result.get(CaptureResult.SCALER_CROP_REGION)));}
                 }catch(Throwable ignored){}
                 return c.proceed();
             });
             resultTraceReady=true;
         }catch(Throwable t){info("V11_RESULT_TRACE_UNAVAILABLE "+t.getClass().getSimpleName());}
     }
+    private static int lensSlot(int mode,float from,float to){return (mode==PHOTO_MODE?2:0)+(to>from?0:1);}
+    private boolean lensCrosses(int mode,float from,float to){
+        LensObservation o=observedLens.get(lensSlot(mode,from,to));
+        return o!=null&&SystemClock.uptimeMillis()-o.at<300000L&&MotionSmoothing.crosses(from,to,o.before,o.after);
+    }
+    private synchronized void observeLens(Trace t,TotalCaptureResult result,long now){
+        if(!t.learning||now>t.learnUntil||trace!=t||!PresetRamp.validStart(t.from,t.target))return;
+        String id=result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+        Float ratio=result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        if(id==null||ratio==null||!ManualTracking.valid(ratio)||ratio<Math.min(t.from,t.target)*.98f||ratio>Math.max(t.from,t.target)*1.02f)return;
+        if(t.physicalId!=null&&!id.equals(t.physicalId)&&PresetRamp.validStart(t.physicalRatio,ratio)
+            &&Math.abs(ratio-t.physicalRatio)>.005f&&now-t.physicalAt<=200L
+            &&Math.abs(Math.log((double)ratio/t.physicalRatio))<.35
+            &&(ratio-t.physicalRatio)*(t.target-t.physicalRatio)>0){
+            observedLens.set(lensSlot(t.mode,t.physicalRatio,ratio),new LensObservation(t.physicalRatio,ratio,now));
+            info("V16_LENS_OBS mode="+t.mode+" from="+t.physicalRatio+" to="+ratio);
+        }
+        t.physicalId=id;t.physicalRatio=ratio;t.physicalAt=now;
+    }
     private static String cropSize(Rect r){return r==null?"null":r.width()+"x"+r.height();}
 
     private Object indexEntry(XposedInterface.Chain c)throws Throwable{
         Entry entry=null;
-        if(indexReady&&onMain()&&enabled())try{
+        if(indexReady&&onMain()&&anyEnabled())try{
             Object owner=c.getThisObject(),arg=c.getArgs().get(0);
             Object tag=arg instanceof View?((View)arg).getTag():null;
-            if(owner!=null&&fragmentMode.getInt(owner)==VIDEO_MODE&&indexTagRatio.getDeclaringClass().isInstance(tag)){
+            if(owner!=null&&presetOwner(owner,fragmentMode.getInt(owner))&&indexTagRatio.getDeclaringClass().isInstance(tag)){
                 Object value=indexTagRatio.get(tag);
                 if(value instanceof Float)entry=new Entry(owner,indexAnimator.get(owner),indexAnimator,(Float)value,4,true);
             }
@@ -396,11 +523,11 @@ public final class ZoomHook extends XposedModule {
     }
     private Object toggleEntry(XposedInterface.Chain c)throws Throwable{
         Entry entry=null;
-        if(toggleReady&&onMain()&&enabled())try{
+        if(toggleReady&&onMain()&&anyEnabled())try{
             Object owner=c.getThisObject();
             float target=(Float)c.getArgs().get(0);
             int action=(Integer)c.getArgs().get(1);
-            if(owner!=null&&fragmentMode.getInt(owner)==VIDEO_MODE&&(action==0||action==25))
+            if(owner!=null&&presetOwner(owner,fragmentMode.getInt(owner))&&(action==0||action==25))
                 entry=new Entry(owner,toggleAnimator.get(owner),toggleAnimator,target,action,false);
         }catch(Throwable t){info("V11_TOGGLE_SKIP "+t.getClass().getSimpleName());}
         return enter(c,entry);
@@ -415,11 +542,13 @@ public final class ZoomHook extends XposedModule {
         // Xiaomi's own duration-scale configuration must run, exactly once.
         Object result=c.proceed();
         Entry e=constructing.get();
-        if(e==null||!configReady||!onMain()||!enabled())return result;
+        if(e==null||!configReady||!onMain()||!anyEnabled())return result;
         try{
             Object arg=c.getArgs().get(0);
             if(!(arg instanceof ValueAnimator)||arg==e.oldAnimator||e.field.get(e.owner)!=arg)return result;
-            if(fragmentMode.getInt(e.owner)!=VIDEO_MODE)return result;
+            e.mode=fragmentMode.getInt(e.owner);
+            if(!presetOwner(e.owner,e.mode))return result;
+            final boolean numbered=e.mode==PHOTO_MODE?photoTarget(e):knownPreset(e.target);
             ValueAnimator a=(ValueAnimator)arg;
             if(a.isRunning()||nativeRuns.containsKey(a))return result;
             long stock=a.getDuration();
@@ -429,11 +558,12 @@ public final class ZoomHook extends XposedModule {
             PresetRamp.Curve ramp=PresetRamp.Curve.defaults();
             float from=Float.NaN;
             boolean adaptive=false,separate=false;
+            float handoff=0;boolean lensExtended=false;
             PresetRamp.LogMapper mapper=null;
-            // V13 preferences are consulted exclusively in this verified video preset
+            // V13 preferences are consulted exclusively in a verified preset
             // animator construction. Manual following has separate preferences.
             // Missing preferences or camera symbols fall back to the proven defaults.
-            if(knownPreset(e.target)){
+            if(numbered){
                 adaptive=advancedFlag(PresetRamp.ADAPTIVE);
                 separate=advancedFlag(PresetRamp.SEPARATE);
                 if(adaptive||separate)from=readPresetStart(e);
@@ -447,14 +577,25 @@ public final class ZoomHook extends XposedModule {
                 }
                 if(ramp.perceptual())mapper=perceptualMapper(e,a);
                 ms=PresetRamp.timing(ms,adaptive,from,e.target);
+                if(advancedFlag(MotionSmoothing.LENS_TIMING)&&rearFragment(e.owner)&&matchingFactory(e,a)&&lensCrosses(e.mode,e.factoryFrom,e.factoryTo)){
+                    ms=MotionSmoothing.lensDuration(ms);lensExtended=true;
+                }
+                // Only a measured recent, same-direction handoff with matching
+                // start and a verified log mapper may modify the chosen shape.
+                if(advancedFlag(MotionSmoothing.HANDOFF)&&mapper!=null&&recent!=null&&recent.mode==e.mode
+                    &&recent.owner.get()==e.owner&&SystemClock.uptimeMillis()-recent.time<=120L
+                    &&PresetRamp.validStart(recent.actual,e.factoryFrom)
+                    &&Math.abs(recent.actual-e.factoryFrom)<=Math.max(.015f,e.factoryFrom*.015f)){
+                    handoff=MotionSmoothing.handoffWeight(recent.velocity,e.factoryFrom,e.factoryTo,ms);
+                }
             }
             // Non-numbered targets keep the native curve, but still avoid
             // manual following. No change to spline values or camera requests.
-            if(knownPreset(e.target))try{
+            if(numbered)try{
                 a.setDuration(ms);
                 final PresetRamp.Curve selected=ramp;
-                final PresetRamp.LogMapper mapped=mapper;
-                a.setInterpolator(mapped==null?selected::evaluate:t->mapped.position(selected.evaluate(t)));
+                final PresetRamp.LogMapper mapped=mapper;final float weight=handoff;
+                a.setInterpolator(mapped==null?selected::evaluate:t->mapped.position(weight==0?selected.evaluate(t):MotionSmoothing.blend(selected.evaluate(t),t,weight)));
                 applied=true;
             }catch(Throwable failure){
                 try{a.setDuration(stock);}catch(Throwable ignored){}
@@ -462,9 +603,9 @@ public final class ZoomHook extends XposedModule {
                 info("V11_ANIMATOR_SKIP "+failure.getClass().getSimpleName());
             }
             stopManualRamps();
-            NativeRun run=new NativeRun(++sequence,e,(int)Math.min(Integer.MAX_VALUE,Math.max(0,a.getDuration())),applied,directPreset());
+            NativeRun run=new NativeRun(++sequence,e,(int)Math.min(Integer.MAX_VALUE,Math.max(0,a.getDuration())),applied,directPreset(),applied&&advancedFlag(MotionSmoothing.LENS_TIMING)&&matchingFactory(e,a)&&rearFragment(e.owner));
             nativeRuns.put(a,run);
-            if(applied)info("V14_PRESET id="+run.id+" source="+run.source+" from="+from+" target="+run.target+" rangeAdaptive="+(adaptive&&PresetRamp.validStart(from,e.target))+" curve="+ramp.key()+" mapping="+(mapper!=null?"log-native":ramp.perceptual()?"normalized-fallback":"legacy")+" duration="+run.duration);
+            if(applied)info("V16_PRESET mode="+run.mode+" handoff="+handoff+" lensTiming="+lensExtended+" id="+run.id+" source="+run.source+" from="+from+" target="+run.target+" rangeAdaptive="+(adaptive&&PresetRamp.validStart(from,e.target))+" curve="+ramp.key()+" mapping="+(mapper!=null?"log-native":ramp.perceptual()?"normalized-fallback":"legacy")+" duration="+run.duration);
             info("V11_NATIVE id="+run.id+" source="+run.source+" target="+run.target+" action="+run.action+" stock="+stock+" duration="+run.duration+" curve="+(applied?ramp.key():"stock")+" applied="+applied+" direct="+run.bypass);
         }catch(Throwable t){info("V11_CONFIG_SKIP "+t.getClass().getSimpleName());}
         return result;
@@ -481,13 +622,16 @@ public final class ZoomHook extends XposedModule {
         NativeRun old=nativeRun.get();
         nativeDepth.set(oldDepth+1);
         if(run==null)nativeRun.remove();else nativeRun.set(run);
-        if(enabled())stopManualRamps();
+        if(anyEnabled())stopManualRamps();
         try{return c.proceed();}
         finally{
             if(oldDepth==0)nativeDepth.remove();else nativeDepth.set(oldDepth);
             if(old==null)nativeRun.remove();else nativeRun.set(old);
             if(terminal!=0&&run!=null){
                 nativeRuns.remove(a);
+                Trace active=trace;if(terminal==2&&active!=null&&active.id==run.id)active.learning=false;
+                if(terminal==2&&run.modified&&run.frames>1&&Float.isFinite(run.velocity))recent=new RecentMotion(run);
+                else if(terminal==1)recent=null;
                 info((terminal==1?"V11_DONE":"V11_CANCEL")+" id="+run.id+" source="+run.source+
                     " target="+run.target+" requested="+run.lastRequested+" manager="+run.lastActual+
                     " frames="+run.frames+" requestedReversals="+run.requestedReversals+
@@ -524,7 +668,12 @@ public final class ZoomHook extends XposedModule {
                 if(Float.isFinite(run.lastRequested)&&(requested-run.lastRequested)*run.direction<-EPS)run.requestedReversals++;
                 if(Float.isFinite(run.lastActual)&&Float.isFinite(actual)&&(actual-run.lastActual)*run.direction<-EPS)run.actualReversals++;
             }
-            run.lastRequested=requested;run.lastActual=actual;run.frames++;
+            long now=SystemClock.uptimeMillis();
+            if(run.frames>0&&Boolean.TRUE.equals(result)&&PresetRamp.validStart(run.lastActual,actual)&&now>run.lastFrameAt&&now-run.lastFrameAt<=100L){
+                float measured=(float)(Math.log((double)actual/run.lastActual)/(now-run.lastFrameAt));
+                run.velocity=Float.isFinite(run.velocity)?(.6f*measured+.4f*run.velocity):measured;
+            }
+            run.lastFrameAt=now;run.lastRequested=requested;run.lastActual=actual;run.frames++;
             if(Boolean.FALSE.equals(result))run.rejected++;
             long elapsed=SystemClock.uptimeMillis()-run.began;
             if(run.frames==1||elapsed>=run.nextSample*(long)Math.max(1,run.duration/4)){
@@ -539,11 +688,18 @@ public final class ZoomHook extends XposedModule {
     // movement observed on this camera build) uses the new follower. Numeric
     // ratios such as 1x/2x/5x are NOT used to identify gestures.
     private Object onZoom(XposedInterface.Chain c)throws Throwable{
-        if(Boolean.TRUE.equals(replay.get()))return c.proceed();
         Object manager=c.getThisObject();
         if(manager==null||videoManager==null||!videoManager.isInstance(manager))return c.proceed();
+        return onManagedZoom(c,manager,false);
+    }
+    private Object onPhotoZoom(XposedInterface.Chain c)throws Throwable{
+        Object m=c.getThisObject();if(!photoReady||!isPhotoManager(m))return c.proceed();
+        return onManagedZoom(c,m,true);
+    }
+    private Object onManagedZoom(XposedInterface.Chain c,Object manager,boolean photo)throws Throwable{
+        if(Boolean.TRUE.equals(replay.get()))return c.proceed();
         if(!onMain()){foreignGeneration.incrementAndGet();return c.proceed();}
-        if(!enabled()||!alive(manager)){
+        if(!trackingActive(manager,photo)){
             cancelManual(manager,"disabled_or_inactive");manualStockUntil.remove(manager);
             return c.proceed();
         }
@@ -554,7 +710,7 @@ public final class ZoomHook extends XposedModule {
         }
         // Pinch, unknown actions, native direct selections and the stock-manual
         // option pass through, including their original return values.
-        if(!manualSmooth()||action!=SLIDER_ACTION){
+        if(!(photo?photoSlider():manualSmooth())||action!=SLIDER_ACTION){
             cancelManual(manager,"stock_action");manualStockUntil.remove(manager);
             return c.proceed();
         }
@@ -583,11 +739,11 @@ public final class ZoomHook extends XposedModule {
                 Float safe=safeTarget(manager,value);
                 if(safe!=null&&ManualTracking.valid(safe)){
                     value=safe;
-                    ManualFollow r=new ManualFollow(manager,target,response,Choreographer.getInstance(),clock);
+                    ManualFollow r=new ManualFollow(manager,target,response,Choreographer.getInstance(),clock,photo);
                     manualRamps.put(manager,r);
                     if(r.queue()){
                         first=r;
-                        if(r.logRun)info("V15_MANUAL_START from="+from+" target="+target+" response="+response+" action="+action);
+                        if(r.logRun)info("V16_MANUAL_START mode="+(photo?PHOTO_MODE:VIDEO_MODE)+" from="+from+" target="+target+" response="+response+" action="+action);
                     }else r.finish(manager,"schedule",true);
                 }
             }
@@ -614,7 +770,7 @@ public final class ZoomHook extends XposedModule {
         if(old!=null)old.cancel(reason);
     }
     private void cancelOtherManual(Object manager){
-        // A newly active video manager supersedes any earlier one.
+        // A newly active eligible manager supersedes any earlier one.
         Iterator<Map.Entry<Object,ManualFollow>> it=manualRamps.entrySet().iterator();
         while(it.hasNext()){
             Map.Entry<Object,ManualFollow> entry=it.next();
@@ -625,20 +781,22 @@ public final class ZoomHook extends XposedModule {
         long now=SystemClock.uptimeMillis();
         manualStockUntil.put(manager,now+MANUAL_BACKOFF_MS);
         if(now-lastManualFallbackLog>=500L){
-            lastManualFallbackLog=now;info("V15_MANUAL_FALLBACK reason="+reason+" stockMs="+MANUAL_BACKOFF_MS);
+            lastManualFallbackLog=now;info("V16_MANUAL_FALLBACK reason="+reason+" stockMs="+MANUAL_BACKOFF_MS);
         }
     }
     private final class ManualFollow implements Choreographer.FrameCallback{
         final WeakReference<Object> manager;
         final Choreographer scheduler;
         final int response,generation=foreignGeneration.get();
+        final boolean photo;
         final long began;
         final boolean logRun=manualLogs++<50;
         float target;
         long lastInput,lastDispatch,nextAt,maxCost;
         int inputs=1,sends,stalled;
         boolean cancelled,pending;
-        ManualFollow(Object m,float target,int response,Choreographer frameClock,long now){
+        ManualFollow(Object m,float target,int response,Choreographer frameClock,long now,boolean photo){
+            this.photo=photo;
             manager=new WeakReference<>(m);this.target=target;this.response=response;scheduler=frameClock;
             began=lastInput=lastDispatch=now;nextAt=now+ManualTracking.MIN_INTERVAL_MS;
         }
@@ -653,7 +811,7 @@ public final class ZoomHook extends XposedModule {
             if(cancelled)return;
             cancelled=true;
             if(pending){try{scheduler.removeFrameCallback(this);}catch(Throwable ignored){}pending=false;}
-            if(logRun)info("V15_MANUAL_END reason="+reason+" inputs="+inputs+" sends="+sends
+            if(logRun)info("V16_MANUAL_END reason="+reason+" inputs="+inputs+" sends="+sends
                 +" target="+target+" maxSetterMs="+maxCost+" elapsed="+(SystemClock.uptimeMillis()-began));
         }
         void finish(Object m,String reason,boolean fallback){
@@ -679,7 +837,7 @@ public final class ZoomHook extends XposedModule {
             pending=false;
             Object m=manager.get();
             if(cancelled||m==null||manualRamps.get(m)!=this)return;
-            if(generation!=foreignGeneration.get()||!enabled()||!manualSmooth()||!alive(m)||hasNativeRun()){
+            if(generation!=foreignGeneration.get()||!trackingActive(m,photo)||!(photo?photoSlider():manualSmooth())||hasNativeRun()){
                 finish(m,"handoff",false);return;
             }
             long clock=SystemClock.uptimeMillis();
@@ -695,13 +853,13 @@ public final class ZoomHook extends XposedModule {
                 // Short, bounded tail once input stops. A blocked/rejecting
                 // camera may not be retried indefinitely or forced to a target.
                 long idle=clock-lastInput;
-                if(idle>Math.max(450L,response*3L)){finish(m,"idle_timeout",true);return;}
-                float next=ManualTracking.next(actual,target,clock-lastDispatch,response,idle>=response*2L);
+                if(idle>Math.min(1100L,Math.max(450L,response*3L))){finish(m,"idle_timeout",true);return;}
+                float next=ManualTracking.next(actual,target,clock-lastDispatch,response,idle>=Math.min(950L,response*2L));
                 Float safe=safeTarget(m,next);
                 if(safe==null||!ManualTracking.valid(safe)){finish(m,"invalid_step",true);return;}
                 Object result;
                 long dispatch=SystemClock.uptimeMillis();
-                try{replay.set(true);result=setter.invoke(m,safe,SLIDER_ACTION);}
+                try{replay.set(true);result=(photo?photoSetter:setter).invoke(m,safe,SLIDER_ACTION);}
                 finally{replay.remove();}
                 afterDispatch(m,actual,result,dispatch);
             }catch(Throwable t){finish(m,"frame_"+t.getClass().getSimpleName(),true);}
@@ -710,7 +868,7 @@ public final class ZoomHook extends XposedModule {
 
     private float readPresetStart(Entry e){
         try{
-            float result=e.index?(indexStartRatio==null?Float.NaN:((Float)indexStartRatio.invoke(null,VIDEO_MODE))):
+            float result=e.index?(indexStartRatio==null?Float.NaN:((Float)indexStartRatio.invoke(null,e.mode==PHOTO_MODE?PHOTO_MODE:VIDEO_MODE))):
                 (toggleStartRatio==null?Float.NaN:toggleStartRatio.getFloat(e.owner));
             return Float.isFinite(result)&&result>0f?result:Float.NaN;
         }catch(Throwable ignored){return Float.NaN;}
@@ -727,6 +885,10 @@ public final class ZoomHook extends XposedModule {
         for(float p:new float[]{.6f,1f,2f,5f,10f})if(Math.abs(p-target)<=Math.max(.035f,p*.015f))return true;
         return false;
     }
+    private boolean trackingActive(Object m,boolean photo){return photo?photoEligible(m):enabled()&&alive(m);}
+    private boolean photoEnabled(){try{return prefs!=null&&prefs.getBoolean(MotionSmoothing.PHOTO,false);}catch(Throwable t){return false;}}
+    private boolean photoPreset(){try{return prefs!=null&&prefs.getBoolean(MotionSmoothing.PHOTO_PRESET,true);}catch(Throwable t){return false;}}
+    private boolean photoSlider(){try{return prefs!=null&&prefs.getBoolean(MotionSmoothing.PHOTO_SLIDER,true);}catch(Throwable t){return false;}}
     private boolean enabled(){try{return prefs!=null&&prefs.getBoolean("enabled_replay_v7",false);}catch(Throwable t){return false;}}
     private boolean manualSmooth(){try{return prefs!=null&&prefs.getBoolean(ManualTracking.ENABLED,true);}catch(Throwable t){return false;}}
     private int manualResponse(){try{return ManualTracking.response(prefs.getInt(ManualTracking.RESPONSE,ManualTracking.DEFAULT_RESPONSE));}catch(Throwable t){return ManualTracking.DEFAULT_RESPONSE;}}

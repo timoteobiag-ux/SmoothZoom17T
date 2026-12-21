@@ -32,7 +32,7 @@ import android.widget.TextView;
 import java.util.Locale;
 import io.github.libxposed.service.XposedService;
 
-/** v0.15 controls. Existing preset preferences remain compatible. */
+/** v0.16 controls. Existing preset preferences remain compatible. */
 public final class SettingsActivity extends Activity {
     private static final int BG=0xff101722, CARD=0xff1a2433, LINE=0xff303e51,
             TEXT=0xfff2f6fc, MUTED=0xffb0bfd2, ACCENT=0xff6ee7f0,
@@ -44,7 +44,7 @@ public final class SettingsActivity extends Activity {
     private XposedService current;
     private SharedPreferences settings;
     private TextView status,durationText,previewValue,previewTarget,manualResponseText;
-    private Switch enable,directPreset,adaptive,separate,manualSmooth;
+    private Switch enable,directPreset,adaptive,separate,manualSmooth,photoEnable,photoPreset,photoSlider,handoff,lensTiming;
     private Button profileButton,directionButton,resetCurve;
     private CurveView editorCurve;
     private TextView editorSummary;
@@ -113,12 +113,14 @@ public final class SettingsActivity extends Activity {
 
         add(column,heading("Xiaomi Smooth Zoom",28),0);
         TextView author=text("by_Timo",19,ACCENT);author.setTypeface(Typeface.DEFAULT,Typeface.BOLD);add(column,author,2);
-        add(column,text("v0.15  •  Camera 6.7.000480.0",12,MUTED),7);
+        add(column,text("v0.16  •  Camera 6.7.000480.0",12,MUTED),7);
         status=text("Connecting to Vector…",13,OFF);status.setPadding(dp(12),dp(10),dp(12),dp(10));status.setBackground(shape(CARD,12,LINE));add(column,status,18);
 
         section(column,"Zoom controls");
         LinearLayout controls=card();enable=toggle(controls,"Smooth video zoom","Enable video zoom hooks, including your preset ramps.");
-        divider(controls);directPreset=toggle(controls,"Direct preset easing","Keep actual camera zoom tracking the eased presets.");
+        divider(controls);photoEnable=toggle(controls,"Smooth photo zoom (beta)","Rear Photo mode. Enable separately after checking Video.");
+        divider(controls);photoPreset=toggle(controls,"Photo preset easing","Use the selected preset curve in rear Photo mode.");
+        divider(controls);directPreset=toggle(controls,"Direct preset easing","Keep actual camera zoom tracking the eased presets in enabled modes.");
         add(column,controls,10);
 
         section(column,"Preset transition timing");
@@ -133,8 +135,9 @@ public final class SettingsActivity extends Activity {
 
         section(column,"Manual zoom");
         LinearLayout manual=card();
-        manualSmooth=toggle(manual,"Smooth slider tracking","Follow your drag continuously. Turn off for stock manual zoom; presets stay eased.");
-        divider(manual);LinearLayout responseRow=horizontal();
+        manualSmooth=toggle(manual,"Video slider tracking","Follow your drag continuously. Turn off for stock manual zoom; presets stay eased.");
+        divider(manual);photoSlider=toggle(manual,"Photo slider tracking","Use the responsive follower in enabled rear Photo mode.");divider(manual);
+        LinearLayout responseRow=horizontal();
         manualResponseText=heading("100 ms",23);weighted(responseRow,manualResponseText);
         manualReset=button("Reset");manualReset.setContentDescription("Reset manual responsiveness to 100 milliseconds");responseRow.addView(manualReset,new LinearLayout.LayoutParams(WRAP,WRAP));add(manual,responseRow,0);
         add(manual,text("Slider response: faster on the left, gentler on the right. Separate from preset duration.",13,MUTED),4);
@@ -143,9 +146,13 @@ public final class SettingsActivity extends Activity {
         manualResponse.setMinimumHeight(dp(48));manualResponse.setContentDescription("Manual slider responsiveness in milliseconds");
         manualResponse.setProgressTintList(ColorStateList.valueOf(ACCENT));manualResponse.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));manualResponse.setThumbTintList(ColorStateList.valueOf(ACCENT));
         add(manual,manualResponse,10);LinearLayout manualLimits=horizontal();
-        weighted(manualLimits,text("60 ms · fast",12,MUTED));manualLimits.addView(text("180 ms · gentle",12,MUTED));add(manual,manualLimits,1);
+        weighted(manualLimits,text("60 ms · fast",12,MUTED));manualLimits.addView(text("500 ms · gentle",12,MUTED));add(manual,manualLimits,1);
         add(column,manual,10);
 
+        section(column,"Advanced motion");
+        LinearLayout advanced=card();handoff=toggle(advanced,"Smooth preset handoff (beta)","Carry a little motion into a rapid tap with a matching log-mapped start. Reversals keep the selected curve.");
+        divider(advanced);lensTiming=toggle(advanced,"Lens-aware timing (beta)","If the camera reports a physical lens change, allow slightly longer future transitions across that range. No forced lens switching.");
+        add(column,advanced,10);
         section(column,"Ramp editor");
         LinearLayout editor=card();separate=toggle(editor,"Separate zoom-in / zoom-out","Choose different curves in each direction.");
         divider(editor);LinearLayout editorRow=horizontal();profileButton=button("Cinematic ▾");weighted(editorRow,profileButton);
@@ -162,7 +169,7 @@ public final class SettingsActivity extends Activity {
             final int index=i;Button chip=button(LABELS[i]);chip.setTextSize(13);chip.setPadding(dp(2),0,dp(2),0);chip.setContentDescription("Preview "+LABELS[i]+" zoom");
             LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(0,dp(48),1f);if(i>0)pp.leftMargin=dp(6);presets.addView(chip,pp);choices[i]=chip;chip.setOnClickListener(v->startPreview(simulatedZoom,PRESETS[index]));
         }
-        add(demo,presets,12);add(demo,text("Simulation only. Perceptual and Silky show intended log zoom progress; actual lens transitions may differ.",12,MUTED),12);add(column,demo,10);selectPreviewTarget(5f);
+        add(demo,presets,12);add(demo,text("Simulation only. Log profiles show intended proportional zoom progress; actual lens transitions may differ.",12,MUTED),12);add(column,demo,10);selectPreviewTarget(5f);
         add(column,text("Force-stop and reopen Camera after saving settings. Stock lens selection, zoom limits and OIS are unchanged.",13,MUTED),22);
         setConnected(false);refreshEditor();
         adaptive.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null){saveBoolean(PresetRamp.ADAPTIVE,value);refreshPreviewLabel();}});
@@ -173,7 +180,12 @@ public final class SettingsActivity extends Activity {
             }).setNegativeButton("Cancel",null).show();});
         directionButton.setOnClickListener(v->{if(settings!=null&&separate.isChecked()){editingOut=!editingOut;refreshEditor();}});
         resetCurve.setOnClickListener(v->{if(settings!=null){setEditCurve(PresetRamp.Curve.defaults());saveCurve();refreshEditor();refreshPreviewLabel();}});
-        enable.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean("enabled_replay_v7",value);});
+        enable.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null){saveBoolean("enabled_replay_v7",value);updateManualControls(settings!=null);}});
+        photoEnable.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null){saveBoolean(MotionSmoothing.PHOTO,value);updateManualControls(settings!=null);}});
+        photoPreset.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean(MotionSmoothing.PHOTO_PRESET,value);});
+        photoSlider.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null){saveBoolean(MotionSmoothing.PHOTO_SLIDER,value);updateManualControls(settings!=null);}});
+        handoff.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean(MotionSmoothing.HANDOFF,value);});
+        lensTiming.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean(MotionSmoothing.LENS_TIMING,value);});
         directPreset.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean("direct_preset_v11",value);});
         duration.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             @Override public void onProgressChanged(SeekBar bar,int value,boolean user){durationText.setText((value+120)+" ms");refreshPreviewLabel();if(user&&!draggingDuration&&!loading&&settings!=null)saveDuration(value+120); }
@@ -202,11 +214,12 @@ public final class SettingsActivity extends Activity {
 
     private void setConnected(boolean ready){
         enable.setEnabled(ready);directPreset.setEnabled(ready);duration.setEnabled(ready);reset.setEnabled(ready);reset.setAlpha(ready?1f:.5f);
-        manualSmooth.setEnabled(ready);updateManualControls(ready);
+        manualSmooth.setEnabled(ready);photoEnable.setEnabled(ready);handoff.setEnabled(ready);lensTiming.setEnabled(ready);updateManualControls(ready);
         adaptive.setEnabled(ready);separate.setEnabled(ready);profileButton.setEnabled(ready);resetCurve.setEnabled(ready);directionButton.setEnabled(ready&&separate.isChecked());if(!ready&&editorCurve!=null)editorCurve.abortDrag();
     }
     private void updateManualControls(boolean connected){
-        boolean active=connected&&manualSmooth.isChecked();
+        photoPreset.setEnabled(connected&&photoEnable.isChecked());photoSlider.setEnabled(connected&&photoEnable.isChecked());
+        boolean active=connected&&(manualSmooth.isChecked()||(photoEnable.isChecked()&&photoSlider.isChecked()));
         manualResponse.setEnabled(active);manualReset.setEnabled(active);manualReset.setAlpha(active?1f:.5f);
         manualResponseText.setAlpha(active?1f:.5f);
     }
@@ -227,7 +240,7 @@ public final class SettingsActivity extends Activity {
         if(editorCurve==null)return;PresetRamp.Curve c=editCurve();profileButton.setText(c.label()+" ▾");
         directionButton.setText(separate.isChecked()?(editingOut?"Zoom-out":"Zoom-in"):"Both directions");
         directionButton.setEnabled(settings!=null&&separate.isChecked());
-        String[] desc={"Cubic ease-out · original working curve","Smooth start and finish","Fast start, longer gentle finish","Slow start, accelerating finish","Drag either handle to shape the curve","Constant progress","Soft launch, long deceleration · log zoom progress","Gentle start and stop · log zoom progress"};
+        String[] desc={"Cubic ease-out · original working curve","Smooth start and finish","Fast start, longer gentle finish","Slow start, accelerating finish","Drag either handle to shape the curve","Constant progress","Soft launch, long deceleration · log zoom progress","Gentle start and stop · log zoom progress","Soft acceleration and a gradual finish · original Vivo-inspired log curve","Responsive acceleration and controlled landing · original Huawei-inspired log curve"};
         editorSummary.setText(desc[c.profile]+(c.profile==PresetRamp.CUSTOM?String.format(Locale.US,"\nP1 %.2f, %.2f   P2 %.2f, %.2f",c.x1/1000f,c.y1/1000f,c.x2/1000f,c.y2/1000f):""));editorCurve.invalidate();
     }
     private void refreshPreviewLabel(){
@@ -256,6 +269,11 @@ public final class SettingsActivity extends Activity {
             enable.setChecked(settings.getBoolean("enabled_replay_v7",false));
             directPreset.setChecked(settings.getBoolean("direct_preset_v11",true));
             manualSmooth.setChecked(settings.getBoolean(ManualTracking.ENABLED,true));
+            photoEnable.setChecked(settings.getBoolean(MotionSmoothing.PHOTO,false));
+            photoPreset.setChecked(settings.getBoolean(MotionSmoothing.PHOTO_PRESET,true));
+            photoSlider.setChecked(settings.getBoolean(MotionSmoothing.PHOTO_SLIDER,true));
+            handoff.setChecked(settings.getBoolean(MotionSmoothing.HANDOFF,false));
+            lensTiming.setChecked(settings.getBoolean(MotionSmoothing.LENS_TIMING,false));
             int manualMs=ManualTracking.response(settings.getInt(ManualTracking.RESPONSE,ManualTracking.DEFAULT_RESPONSE));
             manualResponse.setProgress(Math.round((manualMs-ManualTracking.MIN_RESPONSE)/10f));
             inCurve=readCurve(PresetRamp.IN);outCurve=readCurve(PresetRamp.OUT);

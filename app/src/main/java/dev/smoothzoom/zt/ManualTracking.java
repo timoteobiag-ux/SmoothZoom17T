@@ -5,7 +5,7 @@ package dev.smoothzoom.zt;
 public final class ManualTracking {
     private ManualTracking() {}
     public static final String ENABLED="manual_smooth_v15", RESPONSE="manual_response_v15";
-    public static final int MIN_RESPONSE=60, MAX_RESPONSE=180, DEFAULT_RESPONSE=100;
+    public static final int MIN_RESPONSE=60, MAX_RESPONSE=500, DEFAULT_RESPONSE=100;
     // Request pacing (not a promise about sensor or recorded-video FPS).
     public static final long MIN_INTERVAL_MS=24L;
     public static int response(int value){return Math.max(MIN_RESPONSE,Math.min(MAX_RESPONSE,value));}
@@ -21,7 +21,11 @@ public final class ManualTracking {
         if(near(current,target)||settle)return target;
         double delta=Math.log((double)target/current);
         double dt=Math.max(1,Math.min(48,elapsedMs));
-        double gain=1+.65*Math.min(1,Math.abs(delta)/Math.log(2.0));
+        double gap=Math.min(1,Math.abs(delta)/Math.log(2.0));
+        // Preserve the proven v15 response at <=180 ms. Long settings gain
+        // extra catch-up only for large gaps, so fast drags do not fall far behind.
+        double extra=Math.max(0,response(response)-180)/320.0;
+        double gain=1+(.65+1.15*extra)*gap;
         double alpha=-Math.expm1(-3.0*dt*gain/response(response));
         float value=(float)(current*Math.exp(delta*alpha));
         value=Math.max(Math.min(current,target),Math.min(Math.max(current,target),value));
