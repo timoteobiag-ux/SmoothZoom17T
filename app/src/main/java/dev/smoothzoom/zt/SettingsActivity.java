@@ -20,7 +20,7 @@ public final class SettingsActivity extends Activity {
     private XposedService current;
     private SharedPreferences settings;
     private TextView status,durationText;
-    private Switch enable;
+    private Switch enable,directPreset;
     private SeekBar duration;
     private boolean loading;
     private final Runnable refresh=new Runnable(){
@@ -38,19 +38,26 @@ public final class SettingsActivity extends Activity {
         column.setPadding(dp(24),dp(48),dp(24),dp(28));column.setBackgroundColor(Color.rgb(241,247,247));
         scroll.addView(column);setContentView(scroll);
         TextView title=text("SmoothZoom 17T",30,ink);column.addView(title);
-        TextView subtitle=text("Camera 6.7.000480.0 · v0.10 native ease-out beta",14,accent);column.addView(subtitle);
+        TextView subtitle=text("Camera 6.7.000480.0 · v0.11 camera-track beta",14,accent);column.addView(subtitle);
         status=text("Waiting for Vector framework…",16,ink);status.setPadding(0,dp(28),0,dp(12));column.addView(status);
         enable=new Switch(this);enable.setText("Smooth video zoom");enable.setTextSize(19);enable.setTextColor(ink);
         enable.setEnabled(false);column.addView(enable);
-        TextView note=text("Off = stock zoom. On = fast-to-slow easing on Xiaomi’s own video preset animator. Manual zoom retains its existing smoothing.",14,ink);
+        TextView note=text("Off = stock zoom. On = eased video zoom. Manual zoom retains its existing smoothing.",14,ink);
         note.setPadding(0,dp(6),0,dp(24));column.addView(note);
+        directPreset=new Switch(this);directPreset.setText("Direct preset easing");directPreset.setTextSize(18);directPreset.setTextColor(ink);
+        directPreset.setEnabled(false);column.addView(directPreset);
+        TextView presetNote=text("On = clear the fixed camera target hint during preset starts, keeping the eased frame-by-frame requests. Off = v0.10 preset behavior.",14,ink);
+        presetNote.setPadding(0,dp(6),0,dp(24));column.addView(presetNote);
         durationText=text("Transition 300 ms",18,ink);column.addView(durationText);
         duration=new SeekBar(this);duration.setMax(380);duration.setProgress(180);duration.setEnabled(false);column.addView(duration);
         column.addView(text("120 ms  —  500 ms",14,accent));
-        TextView other=text("\nStock zoom limits, OIS and lens selection are unchanged. Camera scope only. Force-stop Camera after changing settings.\n\nIn Vector logs, look for SmoothZoom17T and V10_NATIVE / V10_STEP / V10_DONE.",15,ink);
+        TextView other=text("\nStock zoom limits, OIS and lens selection are unchanged. Camera scope only. Force-stop Camera after changing settings.\n\nIn logs, look for V11_TARGET_HINT / V11_TARGET_APPLY / V11_REQUEST / V11_RESULT. Result metadata is not measured optical magnification.",15,ink);
         column.addView(other);
         enable.setOnCheckedChangeListener((button,value)->{
             if(!loading && settings!=null) save("enabled_replay_v7",value);
+        });
+        directPreset.setOnCheckedChangeListener((button,value)->{
+            if(!loading && settings!=null)save("direct_preset_v11",value);
         });
         duration.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             @Override public void onProgressChanged(SeekBar bar,int value,boolean user){durationText.setText("Transition "+(value+120)+" ms");}
@@ -68,13 +75,14 @@ public final class SettingsActivity extends Activity {
     private void connect(){
         XposedService s=((ZoomApplication)getApplication()).service;
         if(s==current && settings!=null)return;
-        if(s==null){current=null;settings=null;enable.setEnabled(false);duration.setEnabled(false);status.setText("Enable SmoothZoom 17T in Vector first.");return;}
+        if(s==null){current=null;settings=null;enable.setEnabled(false);directPreset.setEnabled(false);duration.setEnabled(false);status.setText("Enable SmoothZoom 17T in Vector first.");return;}
         try{
             settings=s.getRemotePreferences("settings");current=s;
             loading=true;enable.setChecked(settings.getBoolean("enabled_replay_v7",false));
+            directPreset.setChecked(settings.getBoolean("direct_preset_v11",true));
             duration.setProgress(ZoomMath.duration(settings.getInt("duration_replay_v7",300))-120);
-            enable.setEnabled(true);duration.setEnabled(true);status.setText("Framework settings connected.");
-        }catch(Throwable t){status.setText("Framework unavailable: "+t.getClass().getSimpleName());settings=null;enable.setEnabled(false);duration.setEnabled(false);}
+            enable.setEnabled(true);directPreset.setEnabled(true);duration.setEnabled(true);status.setText("Framework settings connected.");
+        }catch(Throwable t){status.setText("Framework unavailable: "+t.getClass().getSimpleName());settings=null;enable.setEnabled(false);directPreset.setEnabled(false);duration.setEnabled(false);}
         finally{loading=false;}
     }
     @Override protected void onResume(){super.onResume();handler.post(refresh);}
