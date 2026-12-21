@@ -37,7 +37,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout column=new LinearLayout(this);column.setOrientation(LinearLayout.VERTICAL);
         column.setPadding(dp(24),dp(48),dp(24),dp(28));column.setBackgroundColor(Color.rgb(241,247,247));
         scroll.addView(column);setContentView(scroll);
-        TextView title=text("SmoothZoom 17T",30,ink);column.addView(title);
+        TextView title=text("Xiaomi Smooth Zoom by_Timo",30,ink);column.addView(title);
         TextView subtitle=text("Camera 6.7.000480.0 · v0.11 camera-track beta",14,accent);column.addView(subtitle);
         status=text("Waiting for Vector framework…",16,ink);status.setPadding(0,dp(28),0,dp(12));column.addView(status);
         enable=new Switch(this);enable.setText("Smooth video zoom");enable.setTextSize(19);enable.setTextColor(ink);
@@ -75,7 +75,7 @@ public final class SettingsActivity extends Activity {
     private void connect(){
         XposedService s=((ZoomApplication)getApplication()).service;
         if(s==current && settings!=null)return;
-        if(s==null){current=null;settings=null;enable.setEnabled(false);directPreset.setEnabled(false);duration.setEnabled(false);status.setText("Enable SmoothZoom 17T in Vector first.");return;}
+        if(s==null){current=null;settings=null;enable.setEnabled(false);directPreset.setEnabled(false);duration.setEnabled(false);status.setText("Enable Xiaomi Smooth Zoom by_Timo in Vector first.");return;}
         try{
             settings=s.getRemotePreferences("settings");current=s;
             loading=true;enable.setChecked(settings.getBoolean("enabled_replay_v7",false));
