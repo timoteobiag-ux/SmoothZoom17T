@@ -58,7 +58,9 @@ public final class ZoomHook extends XposedModule {
     private Handler main;
     private SharedPreferences prefs;
     private Method setter,getter,rangeGetter,isAlive,indexStartRatio;
-    private Field toggleStartRatio;
+    private Field toggleStartRatio, forwardSpline, inverseSpline;
+    private Method splineAt;
+    private boolean perceptualReady;
     private Field managerOwner,fragmentMode,indexAnimator,toggleAnimator,indexTagRatio;
     private Class<?> videoManager;
     private boolean installed,managerReady,configReady,indexReady,toggleReady;
@@ -73,6 +75,8 @@ public final class ZoomHook extends XposedModule {
         final float target;
         final int action;
         final boolean index;
+        ValueAnimator factoryAnimator;
+        float factoryFrom=Float.NaN,factoryTo=Float.NaN;
         Entry(Object owner,Object oldAnimator,Field field,float target,int action,boolean index){
             this.owner=owner;this.oldAnimator=oldAnimator;this.field=field;
             this.target=target;this.action=action;this.index=index;
@@ -155,7 +159,52 @@ public final class ZoomHook extends XposedModule {
         // recognized start consumer may authorize replacing its positive value.
         if(indexReady&&managerReady)installTargetHint(loader);
         if(indexReady&&managerReady)installDiagnostics(loader);
-        info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=v13-configurable directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
+        if(indexReady&&managerReady)installPerceptual(loader);
+        info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=v14-configurable perceptualMapper="+perceptualReady+" directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
+    }
+    private void installPerceptual(ClassLoader loader){
+        try{
+            Class<?> factory=Class.forName("nt.i",false,loader),spline=Class.forName("ot.T$a",false,loader);
+            Method create=checkedMethod(factory,"n",ValueAnimator.class,float.class,float.class);
+            forwardSpline=checkedField(factory,"e",spline);
+            inverseSpline=checkedField(factory,"f",spline);
+            splineAt=checkedMethod(spline,"b",float.class,float.class);
+            if(!java.lang.reflect.Modifier.isStatic(create.getModifiers())||
+                !java.lang.reflect.Modifier.isStatic(forwardSpline.getModifiers())||
+                !java.lang.reflect.Modifier.isStatic(inverseSpline.getModifiers())||
+                java.lang.reflect.Modifier.isStatic(splineAt.getModifiers()))throw new IllegalStateException("spline signature");
+            hook(create).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::captureFactory);
+            perceptualReady=true;
+        }catch(Throwable t){info("V14_MAPPER_UNAVAILABLE "+t.getClass().getSimpleName());}
+    }
+    private Object captureFactory(XposedInterface.Chain c)throws Throwable{
+        // Observe only; stock constructor, values and listeners remain untouched.
+        Object result=c.proceed();
+        Entry e=constructing.get();
+        if(e!=null&&onMain()&&result instanceof ValueAnimator)try{
+            float from=(Float)c.getArgs().get(0),to=(Float)c.getArgs().get(1);
+            e.factoryAnimator=(ValueAnimator)result;e.factoryFrom=from;e.factoryTo=to;
+        }catch(Throwable ignored){}
+        return result;
+    }
+    private boolean matchingFactory(Entry e,ValueAnimator a){
+        return e.factoryAnimator==a&&PresetRamp.validStart(e.factoryFrom,e.factoryTo)&&
+            Math.abs(e.factoryTo-e.target)<=Math.max(.035f,e.target*.015f);
+    }
+    private PresetRamp.LogMapper perceptualMapper(Entry e,ValueAnimator a){
+        if(!perceptualReady||!matchingFactory(e,a))return null;
+        try{
+            Object forward=forwardSpline.get(null),inverse=inverseSpline.get(null);
+            float start=(Float)splineAt.invoke(forward,e.factoryFrom),end=(Float)splineAt.invoke(forward,e.factoryTo);
+            if(!Float.isFinite(start)||!Float.isFinite(end)||start==end)return null;
+            float[] samples=new float[129];
+            for(int i=0;i<samples.length;i++){
+                float fraction=i/(float)(samples.length-1);
+                float mapped=i==samples.length-1?end:start+(end-start)*fraction;
+                samples[i]=(Float)splineAt.invoke(inverse,mapped);
+            }
+            return PresetRamp.LogMapper.build(e.factoryFrom,e.factoryTo,samples);
+        }catch(Throwable ignored){return null;}
     }
     private void installIndex(ClassLoader loader)throws Exception{
         Class<?> owner=Class.forName("P4.d",false,loader);
@@ -375,6 +424,7 @@ public final class ZoomHook extends XposedModule {
             PresetRamp.Curve ramp=PresetRamp.Curve.defaults();
             float from=Float.NaN;
             boolean adaptive=false,separate=false;
+            PresetRamp.LogMapper mapper=null;
             // V13 preferences are consulted exclusively in this verified video preset
             // animator construction. ManualRamp retains the original duration and math.
             // Missing preferences or camera symbols fall back to the proven defaults.
@@ -382,14 +432,24 @@ public final class ZoomHook extends XposedModule {
                 adaptive=advancedFlag(PresetRamp.ADAPTIVE);
                 separate=advancedFlag(PresetRamp.SEPARATE);
                 if(adaptive||separate)from=readPresetStart(e);
-                ramp=PresetRamp.choose(readCurve(PresetRamp.IN),readCurve(PresetRamp.OUT),separate,from,e.target);
+                PresetRamp.Curve in=readCurve(PresetRamp.IN),out=readCurve(PresetRamp.OUT);
+                ramp=PresetRamp.choose(in,out,separate,from,e.target);
+                // Preserve v13 selection/timing for legacy-only settings. Prefer the
+                // actual stock animator start when either active profile is perceptual.
+                if((in.perceptual()||(separate&&out.perceptual()))&&matchingFactory(e,a)){
+                    from=e.factoryFrom;
+                    ramp=PresetRamp.choose(in,out,separate,from,e.target);
+                }
+                if(ramp.perceptual())mapper=perceptualMapper(e,a);
                 ms=PresetRamp.timing(ms,adaptive,from,e.target);
             }
             // Non-numbered targets keep the native curve, but still avoid
             // legacy replay. No change to spline values or camera requests.
             if(knownPreset(e.target))try{
                 a.setDuration(ms);
-                a.setInterpolator(ramp::evaluate);
+                final PresetRamp.Curve selected=ramp;
+                final PresetRamp.LogMapper mapped=mapper;
+                a.setInterpolator(mapped==null?selected::evaluate:t->mapped.position(selected.evaluate(t)));
                 applied=true;
             }catch(Throwable failure){
                 try{a.setDuration(stock);}catch(Throwable ignored){}
@@ -399,7 +459,7 @@ public final class ZoomHook extends XposedModule {
             stopManualRamps();
             NativeRun run=new NativeRun(++sequence,e,(int)Math.min(Integer.MAX_VALUE,Math.max(0,a.getDuration())),applied,directPreset());
             nativeRuns.put(a,run);
-            if(applied)info("V13_PRESET id="+run.id+" source="+run.source+" from="+from+" target="+run.target+" rangeAdaptive="+(adaptive&&PresetRamp.validStart(from,e.target))+" curve="+ramp.key()+" duration="+run.duration);
+            if(applied)info("V14_PRESET id="+run.id+" source="+run.source+" from="+from+" target="+run.target+" rangeAdaptive="+(adaptive&&PresetRamp.validStart(from,e.target))+" curve="+ramp.key()+" mapping="+(mapper!=null?"log-native":ramp.perceptual()?"normalized-fallback":"legacy")+" duration="+run.duration);
             info("V11_NATIVE id="+run.id+" source="+run.source+" target="+run.target+" action="+run.action+" stock="+stock+" duration="+run.duration+" curve="+(applied?ramp.key():"stock")+" applied="+applied+" direct="+run.bypass);
         }catch(Throwable t){info("V11_CONFIG_SKIP "+t.getClass().getSimpleName());}
         return result;

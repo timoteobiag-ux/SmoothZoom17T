@@ -6,8 +6,8 @@ android {
         applicationId 'dev.smoothzoom.zt'
         minSdk 29
         targetSdk 35
-        versionCode 14
-        versionName '0.13-custom-ramp'
+        versionCode 15
+        versionName '0.14-perceptual'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { release { minifyEnabled false } }

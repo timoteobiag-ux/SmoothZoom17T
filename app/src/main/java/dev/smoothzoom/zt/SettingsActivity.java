@@ -32,7 +32,7 @@ import android.widget.TextView;
 import java.util.Locale;
 import io.github.libxposed.service.XposedService;
 
-/** v0.13 controls. Existing camera preferences remain compatible. */
+/** v0.14 controls. Existing camera preferences remain compatible. */
 public final class SettingsActivity extends Activity {
     private static final int BG=0xff101722, CARD=0xff1a2433, LINE=0xff303e51,
             TEXT=0xfff2f6fc, MUTED=0xffb0bfd2, ACCENT=0xff6ee7f0,
@@ -113,11 +113,11 @@ public final class SettingsActivity extends Activity {
 
         add(column,heading("Xiaomi Smooth Zoom",28),0);
         TextView author=text("by_Timo",19,ACCENT);author.setTypeface(Typeface.DEFAULT,Typeface.BOLD);add(column,author,2);
-        add(column,text("v0.13  •  Camera 6.7.000480.0",12,MUTED),7);
+        add(column,text("v0.14  •  Camera 6.7.000480.0",12,MUTED),7);
         status=text("Connecting to Vector…",13,OFF);status.setPadding(dp(12),dp(10),dp(12),dp(10));status.setBackground(shape(CARD,12,LINE));add(column,status,18);
 
         section(column,"Zoom controls");
-        LinearLayout controls=card();enable=toggle(controls,"Smooth video zoom","Enable eased zoom in Video mode.");
+        LinearLayout controls=card();enable=toggle(controls,"Smooth video zoom","Enable eased video zoom. Choose a preset ramp below.");
         divider(controls);directPreset=toggle(controls,"Direct preset easing","Keep actual camera zoom tracking the eased presets.");
         add(column,controls,10);
 
@@ -147,7 +147,7 @@ public final class SettingsActivity extends Activity {
             final int index=i;Button chip=button(LABELS[i]);chip.setTextSize(13);chip.setPadding(dp(2),0,dp(2),0);chip.setContentDescription("Preview "+LABELS[i]+" zoom");
             LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(0,dp(48),1f);if(i>0)pp.leftMargin=dp(6);presets.addView(chip,pp);choices[i]=chip;chip.setOnClickListener(v->startPreview(simulatedZoom,PRESETS[index]));
         }
-        add(demo,presets,12);add(demo,text("Simulation only. Tap a preset or Replay to see the timing.",12,MUTED),12);add(column,demo,10);selectPreviewTarget(5f);
+        add(demo,presets,12);add(demo,text("Simulation only. Perceptual and Silky show intended log zoom progress; actual lens transitions may differ.",12,MUTED),12);add(column,demo,10);selectPreviewTarget(5f);
         add(column,text("Force-stop and reopen Camera after saving settings. Stock lens selection, zoom limits and OIS are unchanged.",13,MUTED),22);
         setConnected(false);refreshEditor();
         adaptive.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null){saveBoolean(PresetRamp.ADAPTIVE,value);refreshPreviewLabel();}});
@@ -191,7 +191,7 @@ public final class SettingsActivity extends Activity {
         if(editorCurve==null)return;PresetRamp.Curve c=editCurve();profileButton.setText(c.label()+" ▾");
         directionButton.setText(separate.isChecked()?(editingOut?"Zoom-out":"Zoom-in"):"Both directions");
         directionButton.setEnabled(settings!=null&&separate.isChecked());
-        String[] desc={"Cubic ease-out · original working curve","Smooth start and finish","Fast start, longer gentle finish","Slow start, accelerating finish","Drag either handle to shape the curve","Constant progress"};
+        String[] desc={"Cubic ease-out · original working curve","Smooth start and finish","Fast start, longer gentle finish","Slow start, accelerating finish","Drag either handle to shape the curve","Constant progress","Soft launch, long deceleration · log zoom progress","Gentle start and stop · log zoom progress"};
         editorSummary.setText(desc[c.profile]+(c.profile==PresetRamp.CUSTOM?String.format(Locale.US,"\nP1 %.2f, %.2f   P2 %.2f, %.2f",c.x1/1000f,c.y1/1000f,c.x2/1000f,c.y2/1000f):""));editorCurve.invalidate();
     }
     private void refreshPreviewLabel(){
@@ -237,8 +237,7 @@ public final class SettingsActivity extends Activity {
         final int generation=previewGeneration;
         ValueAnimator a=ValueAnimator.ofFloat(0f,1f);previewAnimator=a;
         a.setDuration(ms);a.setInterpolator(new LinearInterpolator());
-        a.addUpdateListener(frame->{if(generation!=previewGeneration)return;float t=(Float)frame.getAnimatedValue();float eased=used.evaluate(t);
-            simulatedZoom=from+(to-from)*eased;previewValue.setText(ratio(simulatedZoom));curve.setProgress(t);
+        a.addUpdateListener(frame->{if(generation!=previewGeneration)return;float t=(Float)frame.getAnimatedValue();simulatedZoom=used.previewRatio(from,to,t);previewValue.setText(ratio(simulatedZoom));curve.setProgress(t);
         });a.start();
     }
     private void cancelPreview(){previewGeneration++;if(previewAnimator!=null){previewAnimator.cancel();previewAnimator=null;}}
