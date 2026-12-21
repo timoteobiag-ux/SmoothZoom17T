@@ -57,7 +57,8 @@ public final class ZoomHook extends XposedModule {
 
     private Handler main;
     private SharedPreferences prefs;
-    private Method setter,getter,rangeGetter,isAlive;
+    private Method setter,getter,rangeGetter,isAlive,indexStartRatio;
+    private Field toggleStartRatio;
     private Field managerOwner,fragmentMode,indexAnimator,toggleAnimator,indexTagRatio;
     private Class<?> videoManager;
     private boolean installed,managerReady,configReady,indexReady,toggleReady;
@@ -135,6 +136,11 @@ public final class ZoomHook extends XposedModule {
             Method configure=checkedMethod(Class.forName("B0.d",false,loader),"i",void.class,ValueAnimator.class);
             hook(configure).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::configurePreset);
             configReady=true;
+            // This getter is the same zoom value read by P4.d.Js before constructing
+            // its native animator. Optional: missing symbols leave fixed timing intact.
+            try{indexStartRatio=checkedMethod(Class.forName("com.android.camera.data.data.j",false,loader),"O",float.class,int.class);
+                if(!java.lang.reflect.Modifier.isStatic(indexStartRatio.getModifiers()))indexStartRatio=null;
+            }catch(Throwable ignored){indexStartRatio=null;}
         }catch(Throwable t){info("V11_CONFIG_UNAVAILABLE "+t.getClass().getSimpleName());}
         if(configReady){
             try{installIndex(loader);}catch(Throwable t){info("V11_INDEX_UNAVAILABLE "+t.getClass().getSimpleName());}
@@ -149,7 +155,7 @@ public final class ZoomHook extends XposedModule {
         // recognized start consumer may authorize replacing its positive value.
         if(indexReady&&managerReady)installTargetHint(loader);
         if(indexReady&&managerReady)installDiagnostics(loader);
-        info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=cubic-ease-out directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
+        info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=v13-configurable directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
     }
     private void installIndex(ClassLoader loader)throws Exception{
         Class<?> owner=Class.forName("P4.d",false,loader);
@@ -182,6 +188,8 @@ public final class ZoomHook extends XposedModule {
         hook(cancel).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(c->nativeCallback(c,2));
         hook(entry).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::toggleEntry);
         toggleReady=true;
+        // P4.J.tt constructs the animator from its raw current zoom field l.
+        try{toggleStartRatio=checkedField(owner,"l",float.class);}catch(Throwable ignored){toggleStartRatio=null;}
     }
     private void installTargetHint(ClassLoader loader){
         try{
@@ -364,11 +372,24 @@ public final class ZoomHook extends XposedModule {
             TimeInterpolator original=a.getInterpolator();
             boolean applied=false;
             int ms=duration();
+            PresetRamp.Curve ramp=PresetRamp.Curve.defaults();
+            float from=Float.NaN;
+            boolean adaptive=false,separate=false;
+            // V13 preferences are consulted exclusively in this verified video preset
+            // animator construction. ManualRamp retains the original duration and math.
+            // Missing preferences or camera symbols fall back to the proven defaults.
+            if(knownPreset(e.target)){
+                adaptive=advancedFlag(PresetRamp.ADAPTIVE);
+                separate=advancedFlag(PresetRamp.SEPARATE);
+                if(adaptive||separate)from=readPresetStart(e);
+                ramp=PresetRamp.choose(readCurve(PresetRamp.IN),readCurve(PresetRamp.OUT),separate,from,e.target);
+                ms=PresetRamp.timing(ms,adaptive,from,e.target);
+            }
             // Non-numbered targets keep the native curve, but still avoid
             // legacy replay. No change to spline values or camera requests.
             if(knownPreset(e.target))try{
                 a.setDuration(ms);
-                a.setInterpolator(ZoomMath::presetEaseOut);
+                a.setInterpolator(ramp::evaluate);
                 applied=true;
             }catch(Throwable failure){
                 try{a.setDuration(stock);}catch(Throwable ignored){}
@@ -378,7 +399,8 @@ public final class ZoomHook extends XposedModule {
             stopManualRamps();
             NativeRun run=new NativeRun(++sequence,e,(int)Math.min(Integer.MAX_VALUE,Math.max(0,a.getDuration())),applied,directPreset());
             nativeRuns.put(a,run);
-            info("V11_NATIVE id="+run.id+" source="+run.source+" target="+run.target+" action="+run.action+" stock="+stock+" duration="+run.duration+" curve="+(applied?"cubic-ease-out":"stock")+" applied="+applied+" direct="+run.bypass);
+            if(applied)info("V13_PRESET id="+run.id+" source="+run.source+" from="+from+" target="+run.target+" rangeAdaptive="+(adaptive&&PresetRamp.validStart(from,e.target))+" curve="+ramp.key()+" duration="+run.duration);
+            info("V11_NATIVE id="+run.id+" source="+run.source+" target="+run.target+" action="+run.action+" stock="+stock+" duration="+run.duration+" curve="+(applied?ramp.key():"stock")+" applied="+applied+" direct="+run.bypass);
         }catch(Throwable t){info("V11_CONFIG_SKIP "+t.getClass().getSimpleName());}
         return result;
     }
@@ -538,6 +560,19 @@ public final class ZoomHook extends XposedModule {
         }
     }
 
+    private float readPresetStart(Entry e){
+        try{
+            float result=e.index?(indexStartRatio==null?Float.NaN:((Float)indexStartRatio.invoke(null,VIDEO_MODE))):
+                (toggleStartRatio==null?Float.NaN:toggleStartRatio.getFloat(e.owner));
+            return Float.isFinite(result)&&result>0f?result:Float.NaN;
+        }catch(Throwable ignored){return Float.NaN;}
+    }
+    private boolean advancedFlag(String key){try{return prefs!=null&&prefs.getBoolean(key,false);}catch(Throwable ignored){return false;}}
+    private PresetRamp.Curve readCurve(String prefix){
+        try{if(prefs!=null)return new PresetRamp.Curve(prefs.getInt(prefix+"profile",PresetRamp.CINEMATIC),prefs.getInt(prefix+"x1",333),prefs.getInt(prefix+"y1",1000),prefs.getInt(prefix+"x2",667),prefs.getInt(prefix+"y2",1000));}
+        catch(Throwable ignored){}
+        return PresetRamp.Curve.defaults();
+    }
     private boolean onMain(){return Looper.myLooper()==Looper.getMainLooper();}
     private boolean knownPreset(float target){
         if(!Float.isFinite(target))return false;
