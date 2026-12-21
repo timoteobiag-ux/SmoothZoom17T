@@ -9,17 +9,19 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.graphics.Rect;
-import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.view.View;
+import android.view.Choreographer;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.WeakHashMap;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import io.github.libxposed.api.XposedInterface;
@@ -33,13 +35,15 @@ import io.github.libxposed.api.XposedModule;
  * SAT target hint using the same zero value its end/cancel callbacks write.
  * Keep all native intermediate requests, ratio conversion and cleanup intact.
  * Read-only diagnostics distinguish manager, request and capture-result data.
- * Manual input: retain the proven legacy smoothing path outside native presets.
+ * Manual input: v15 follows the verified slider action using one frame-paced
+ * latest-target tracker. Other actions keep the original camera path.
  */
 public final class ZoomHook extends XposedModule {
     private static final String TAG="SmoothZoom17T", CAMERA="com.android.camera";
     private static final int VIDEO_MODE=162;
     private static final float EPS=.002f;
-    private static final long FRAME_MS=33L;
+    private static final int SLIDER_ACTION=3; // observed continuous slider action on Camera 6.7.000480.0
+    private static final long MANUAL_BACKOFF_MS=160L;
 
     private final ThreadLocal<Boolean> replay=ThreadLocal.withInitial(()->false);
     private final ThreadLocal<Entry> constructing=new ThreadLocal<>();
@@ -51,11 +55,10 @@ public final class ZoomHook extends XposedModule {
     private volatile Trace trace;
     // All maps below are confined to the camera's main thread.
     private final WeakHashMap<ValueAnimator,NativeRun> nativeRuns=new WeakHashMap<>();
-    private final WeakHashMap<Object,ManualRamp> manualRamps=new WeakHashMap<>();
-    private final WeakHashMap<Object,Long> nativeUntil=new WeakHashMap<>();
+    private final WeakHashMap<Object,ManualFollow> manualRamps=new WeakHashMap<>();
+    private final WeakHashMap<Object,Long> manualStockUntil=new WeakHashMap<>();
     private final AtomicInteger foreignGeneration=new AtomicInteger();
 
-    private Handler main;
     private SharedPreferences prefs;
     private Method setter,getter,rangeGetter,isAlive,indexStartRatio;
     private Field toggleStartRatio, forwardSpline, inverseSpline;
@@ -63,10 +66,11 @@ public final class ZoomHook extends XposedModule {
     private boolean perceptualReady;
     private Field managerOwner,fragmentMode,indexAnimator,toggleAnimator,indexTagRatio;
     private Class<?> videoManager;
-    private boolean installed,managerReady,configReady,indexReady,toggleReady;
+    private boolean installed,managerReady,configReady,indexReady,toggleReady,manualHookReady;
     private boolean hintHookReady,indexHintReady,toggleHintReady;
     private boolean requestTraceReady,resultTraceReady,targetTraceReady;
     private int sequence,manualLogs;
+    private long lastManualFallbackLog=-10000L;
     private String process="";
 
     private static final class Entry {
@@ -117,7 +121,6 @@ public final class ZoomHook extends XposedModule {
     @Override public void onPackageReady(PackageReadyParam p){
         if(installed||!CAMERA.equals(p.getPackageName())||!CAMERA.equals(process)||!p.isFirstPackage())return;
         installed=true;
-        main=new Handler(Looper.getMainLooper());
         ClassLoader loader=p.getClassLoader();
         try{prefs=getRemotePreferences("settings");}catch(Throwable t){info("V11_SETTINGS_UNAVAILABLE");}
         try{
@@ -151,15 +154,17 @@ public final class ZoomHook extends XposedModule {
             try{installToggle(loader);}catch(Throwable t){info("V11_TOGGLE_UNAVAILABLE "+t.getClass().getSimpleName());}
         }
         // Safety: if the numbered path cannot be fully identified, don't install
-        // the legacy manager replay on a changed/unverified camera build.
+        // manual following on a changed/unverified camera build.
         if(indexReady&&managerReady)try{
             hook(setter).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(this::onZoom);
+            manualHookReady=true;
         }catch(Throwable t){info("V11_MANUAL_UNAVAILABLE "+t.getClass().getSimpleName());}
         // The target preference is shared with other camera modes. Only a
         // recognized start consumer may authorize replacing its positive value.
         if(indexReady&&managerReady)installTargetHint(loader);
         if(indexReady&&managerReady)installDiagnostics(loader);
         if(indexReady&&managerReady)installPerceptual(loader);
+        info("V15_MANUAL_READY installed="+manualHookReady+" smoothing="+manualSmooth()+" response="+manualResponse()+" sliderAction="+SLIDER_ACTION+" minInterval="+ManualTracking.MIN_INTERVAL_MS);
         info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=v14-configurable perceptualMapper="+perceptualReady+" directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
     }
     private void installPerceptual(ClassLoader loader){
@@ -426,7 +431,7 @@ public final class ZoomHook extends XposedModule {
             boolean adaptive=false,separate=false;
             PresetRamp.LogMapper mapper=null;
             // V13 preferences are consulted exclusively in this verified video preset
-            // animator construction. ManualRamp retains the original duration and math.
+            // animator construction. Manual following has separate preferences.
             // Missing preferences or camera symbols fall back to the proven defaults.
             if(knownPreset(e.target)){
                 adaptive=advancedFlag(PresetRamp.ADAPTIVE);
@@ -444,7 +449,7 @@ public final class ZoomHook extends XposedModule {
                 ms=PresetRamp.timing(ms,adaptive,from,e.target);
             }
             // Non-numbered targets keep the native curve, but still avoid
-            // legacy replay. No change to spline values or camera requests.
+            // manual following. No change to spline values or camera requests.
             if(knownPreset(e.target))try{
                 a.setDuration(ms);
                 final PresetRamp.Curve selected=ramp;
@@ -500,10 +505,10 @@ public final class ZoomHook extends XposedModule {
     }
     private void stopManualRamps(){
         if(!manualRamps.isEmpty()){
-            for(ManualRamp r:manualRamps.values())r.cancel();
+            for(ManualFollow r:manualRamps.values())r.cancel("native");
             manualRamps.clear();
         }
-        nativeUntil.clear();
+        manualStockUntil.clear();
     }
     private Object nativeRequest(XposedInterface.Chain c,Object manager,NativeRun run)throws Throwable{
         if(run==null)return c.proceed();
@@ -530,93 +535,176 @@ public final class ZoomHook extends XposedModule {
         return result;
     }
 
-    // The manual input path is intentionally the v0.9 legacy interpolation,
-    // independent of native preset scheduling and with no source-owned ramp.
+    // Preserve the native preset path exactly. Only action 3 (continuous slider
+    // movement observed on this camera build) uses the new follower. Numeric
+    // ratios such as 1x/2x/5x are NOT used to identify gestures.
     private Object onZoom(XposedInterface.Chain c)throws Throwable{
         if(Boolean.TRUE.equals(replay.get()))return c.proceed();
         Object manager=c.getThisObject();
         if(manager==null||videoManager==null||!videoManager.isInstance(manager))return c.proceed();
         if(!onMain()){foreignGeneration.incrementAndGet();return c.proceed();}
         if(!enabled()||!alive(manager)){
-            ManualRamp old=manualRamps.remove(manager);if(old!=null)old.cancel();nativeUntil.remove(manager);
+            cancelManual(manager,"disabled_or_inactive");manualStockUntil.remove(manager);
             return c.proceed();
         }
         int action=(Integer)c.getArgs().get(1);
-        // Action 4 is the verified numbered strip. Native lifecycle and other
-        // inputs while a preset is active remain Xiaomi-owned. Manual gestures
-        // during a preset may supersede it through the original camera logic.
         if(nativeDepth.get()>0||constructing.get()!=null||action==4||hasNativeRun()||(!toggleReady&&(action==0||action==25))){
             stopManualRamps();
             return nativeRequest(c,manager,nativeRun.get());
         }
-        ManualRamp previous=manualRamps.get(manager);
+        // Pinch, unknown actions, native direct selections and the stock-manual
+        // option pass through, including their original return values.
+        if(!manualSmooth()||action!=SLIDER_ACTION){
+            cancelManual(manager,"stock_action");manualStockUntil.remove(manager);
+            return c.proceed();
+        }
+        long clock=SystemClock.uptimeMillis();
+        Long backoff=manualStockUntil.get(manager);
+        if(backoff!=null&&clock<backoff)return c.proceed();
+        manualStockUntil.remove(manager);
+        cancelOtherManual(manager);
+        ManualFollow old=manualRamps.get(manager),first=null;
+        float value=Float.NaN,from=Float.NaN;
         try{
-            float requested=(Float)c.getArgs().get(0);
-            Float target=safeTarget(manager,requested);
-            float now=readRatio(manager);
-            boolean preset=ZoomMath.isPreset(requested);
-            long clock=SystemClock.uptimeMillis();
-            boolean live=previous!=null&&!previous.cancelled&&previous.generation==foreignGeneration.get();
-            if(live&&previous.preset&&preset&&target!=null&&Math.abs(previous.target-target)<=EPS&&previous.action==action)return Boolean.TRUE;
-            Long until=nativeUntil.get(manager);
-            if((live&&previous.preset&&!preset)||(until!=null&&clock<until)){
-                if(previous!=null){previous.cancel();manualRamps.remove(manager);}
-                nativeUntil.put(manager,clock+120L);
+            Float target=safeTarget(manager,(Float)c.getArgs().get(0));
+            from=readRatio(manager);
+            if(target==null||!ManualTracking.valid(from)||ManualTracking.near(from,target)){
+                cancelManual(manager,"at_target_or_invalid");
+            }else if(old!=null&&!old.cancelled&&old.generation==foreignGeneration.get()){
+                // A drag only replaces the latest target. A single frame callback
+                // survives crossings, direction changes and repeated high-rate input.
+                old.retarget(target,clock);
+                if(old.queue())return Boolean.TRUE; // accepted for coalesced processing
+                old.finish(manager,"schedule",true);
             }else{
-                nativeUntil.remove(manager);
-                if(previous!=null){previous.cancel();manualRamps.remove(manager);}
-                if(target!=null&&Float.isFinite(now)&&now>0&&Math.abs(target-now)>EPS){
-                    ManualRamp r=new ManualRamp(manager,now,target,action,duration(),preset);
+                cancelManual(manager,"new_generation");
+                int response=manualResponse();
+                value=ManualTracking.next(from,target,16L,response,false);
+                Float safe=safeTarget(manager,value);
+                if(safe!=null&&ManualTracking.valid(safe)){
+                    value=safe;
+                    ManualFollow r=new ManualFollow(manager,target,response,Choreographer.getInstance(),clock);
                     manualRamps.put(manager,r);
-                    boolean queued=preset?main.postDelayed(r,FRAME_MS):main.post(r);
-                    if(queued){
-                        if(manualLogs++<30)info("V11_MANUAL from="+now+" to="+target+" action="+action+" duration="+r.duration);
-                        return Boolean.TRUE;
-                    }
-                    manualRamps.remove(manager);
+                    if(r.queue()){
+                        first=r;
+                        if(r.logRun)info("V15_MANUAL_START from="+from+" target="+target+" response="+response+" action="+action);
+                    }else r.finish(manager,"schedule",true);
                 }
             }
         }catch(Throwable t){
-            if(previous!=null){previous.cancel();manualRamps.remove(manager);}
-            info("V11_MANUAL_SKIP "+t.getClass().getSimpleName());
+            cancelManual(manager,"setup");manualFallback(manager,"setup_"+t.getClass().getSimpleName());
         }
-        return c.proceed();
+        // Never invoke stock twice on a throwable: the only c.proceed after
+        // preparation is either the unchanged call OR the immediate first step.
+        if(first==null)return c.proceed();
+        Object result;
+        long dispatch=SystemClock.uptimeMillis();
+        try{
+            replay.set(true);
+            result=c.proceed(new Object[]{value,action});
+        }catch(Throwable failure){
+            first.finish(manager,"first_error",true);
+            throw failure;
+        }finally{replay.remove();}
+        first.afterDispatch(manager,from,result,dispatch);
+        return result;
     }
-    private final class ManualRamp implements Runnable{
-        final WeakReference<Object> manager;
-        final float start,target;
-        final int action,duration,generation=foreignGeneration.get();
-        final boolean preset;
-        final long began=SystemClock.uptimeMillis();
-        boolean cancelled;
-        ManualRamp(Object m,float from,float to,int action,int duration,boolean preset){
-            manager=new WeakReference<>(m);start=from;target=to;this.action=action;this.duration=duration;this.preset=preset;
+    private void cancelManual(Object manager,String reason){
+        ManualFollow old=manualRamps.remove(manager);
+        if(old!=null)old.cancel(reason);
+    }
+    private void cancelOtherManual(Object manager){
+        // A newly active video manager supersedes any earlier one.
+        Iterator<Map.Entry<Object,ManualFollow>> it=manualRamps.entrySet().iterator();
+        while(it.hasNext()){
+            Map.Entry<Object,ManualFollow> entry=it.next();
+            if(entry.getKey()!=manager){entry.getValue().cancel("manager_changed");it.remove();}
         }
-        void cancel(){cancelled=true;main.removeCallbacks(this);}
-        @Override public void run(){
+    }
+    private void manualFallback(Object manager,String reason){
+        long now=SystemClock.uptimeMillis();
+        manualStockUntil.put(manager,now+MANUAL_BACKOFF_MS);
+        if(now-lastManualFallbackLog>=500L){
+            lastManualFallbackLog=now;info("V15_MANUAL_FALLBACK reason="+reason+" stockMs="+MANUAL_BACKOFF_MS);
+        }
+    }
+    private final class ManualFollow implements Choreographer.FrameCallback{
+        final WeakReference<Object> manager;
+        final Choreographer scheduler;
+        final int response,generation=foreignGeneration.get();
+        final long began;
+        final boolean logRun=manualLogs++<50;
+        float target;
+        long lastInput,lastDispatch,nextAt,maxCost;
+        int inputs=1,sends,stalled;
+        boolean cancelled,pending;
+        ManualFollow(Object m,float target,int response,Choreographer frameClock,long now){
+            manager=new WeakReference<>(m);this.target=target;this.response=response;scheduler=frameClock;
+            began=lastInput=lastDispatch=now;nextAt=now+ManualTracking.MIN_INTERVAL_MS;
+        }
+        void retarget(float latest,long now){target=latest;lastInput=now;inputs++;}
+        boolean queue(){
+            if(cancelled)return false;
+            if(pending)return true;
+            try{scheduler.postFrameCallback(this);pending=true;return true;}
+            catch(Throwable ignored){return false;}
+        }
+        void cancel(String reason){
+            if(cancelled)return;
+            cancelled=true;
+            if(pending){try{scheduler.removeFrameCallback(this);}catch(Throwable ignored){}pending=false;}
+            if(logRun)info("V15_MANUAL_END reason="+reason+" inputs="+inputs+" sends="+sends
+                +" target="+target+" maxSetterMs="+maxCost+" elapsed="+(SystemClock.uptimeMillis()-began));
+        }
+        void finish(Object m,String reason,boolean fallback){
+            if(manualRamps.get(m)==this){manualRamps.remove(m);if(fallback)manualFallback(m,reason);}
+            cancel(reason);
+        }
+        void afterDispatch(Object m,float before,Object result,long dispatch){
+            // No work or fallback from stale sessions that were canceled by
+            // synchronous camera callbacks.
+            if(cancelled||manualRamps.get(m)!=this)return;
+            long now=SystemClock.uptimeMillis();
+            sends++;lastDispatch=dispatch;nextAt=now+ManualTracking.MIN_INTERVAL_MS;
+            maxCost=Math.max(maxCost,now-dispatch);
+            float actual=readRatio(m);
+            if(!ManualTracking.valid(actual)){finish(m,"invalid_feedback",true);return;}
+            if(ManualTracking.near(actual,target)){finish(m,"settled",false);return;}
+            if(!Boolean.TRUE.equals(result)){finish(m,"rejected",true);return;}
+            if(Math.abs(actual-before)<.0005f)stalled++;else stalled=0;
+            if(stalled>=3){finish(m,"no_progress",true);return;}
+            if(!queue())finish(m,"schedule",true);
+        }
+        @Override public void doFrame(long frameTimeNanos){
+            pending=false;
             Object m=manager.get();
             if(cancelled||m==null||manualRamps.get(m)!=this)return;
-            if(generation!=foreignGeneration.get()||!enabled()||!alive(m)||hasNativeRun()){
-                manualRamps.remove(m);return;
+            if(generation!=foreignGeneration.get()||!enabled()||!manualSmooth()||!alive(m)||hasNativeRun()){
+                finish(m,"handoff",false);return;
             }
-            float progress=Math.min(1f,(SystemClock.uptimeMillis()-began)/(float)duration);
+            long clock=SystemClock.uptimeMillis();
+            // Pace native submissions on display frames. No accumulating
+            // delayed messages, no catch-up burst, at most one next callback.
+            if(clock<nextAt){if(!queue())finish(m,"schedule",true);return;}
             try{
-                float value=preset?ZoomMath.interpolatePreset(start,target,progress):ZoomMath.interpolate(start,target,progress);
-                Float safe=safeTarget(m,value);
-                if(safe==null){manualRamps.remove(m);return;}
-                boolean send=true;
-                if(preset){
-                    float actual=readRatio(m);
-                    if(!Float.isFinite(actual)||actual<=0||actual<Math.min(start,target)-EPS||actual>Math.max(start,target)+EPS){
-                        manualRamps.remove(m);return;
-                    }
-                    send=target>=start?safe>actual:safe<actual;
-                }
-                if(send){replay.set(true);setter.invoke(m,safe,action);}
-                if(progress<1f&&main.postDelayed(this,FRAME_MS))return;
-            }catch(Throwable t){info("V11_MANUAL_FAIL "+t.getClass().getSimpleName());}
-            finally{replay.remove();}
-            if(manualRamps.get(m)==this)manualRamps.remove(m);
+                Float safeGoal=safeTarget(m,target);
+                float actual=readRatio(m);
+                if(safeGoal==null||!ManualTracking.valid(actual)){finish(m,"range_or_feedback",true);return;}
+                target=safeGoal;
+                if(ManualTracking.near(actual,target)){finish(m,"settled",false);return;}
+                // Short, bounded tail once input stops. A blocked/rejecting
+                // camera may not be retried indefinitely or forced to a target.
+                long idle=clock-lastInput;
+                if(idle>Math.max(450L,response*3L)){finish(m,"idle_timeout",true);return;}
+                float next=ManualTracking.next(actual,target,clock-lastDispatch,response,idle>=response*2L);
+                Float safe=safeTarget(m,next);
+                if(safe==null||!ManualTracking.valid(safe)){finish(m,"invalid_step",true);return;}
+                Object result;
+                long dispatch=SystemClock.uptimeMillis();
+                try{replay.set(true);result=setter.invoke(m,safe,SLIDER_ACTION);}
+                finally{replay.remove();}
+                afterDispatch(m,actual,result,dispatch);
+            }catch(Throwable t){finish(m,"frame_"+t.getClass().getSimpleName(),true);}
         }
     }
 
@@ -640,6 +728,8 @@ public final class ZoomHook extends XposedModule {
         return false;
     }
     private boolean enabled(){try{return prefs!=null&&prefs.getBoolean("enabled_replay_v7",false);}catch(Throwable t){return false;}}
+    private boolean manualSmooth(){try{return prefs!=null&&prefs.getBoolean(ManualTracking.ENABLED,true);}catch(Throwable t){return false;}}
+    private int manualResponse(){try{return ManualTracking.response(prefs.getInt(ManualTracking.RESPONSE,ManualTracking.DEFAULT_RESPONSE));}catch(Throwable t){return ManualTracking.DEFAULT_RESPONSE;}}
     private boolean directPreset(){try{return prefs!=null&&prefs.getBoolean("direct_preset_v11",true);}catch(Throwable t){return false;}}
     private int duration(){try{return ZoomMath.duration(prefs.getInt("duration_replay_v7",300));}catch(Throwable t){return 300;}}
     private float readRatio(Object manager){try{return (Float)getter.invoke(manager);}catch(Throwable t){return Float.NaN;}}

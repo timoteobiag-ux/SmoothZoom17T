@@ -7,7 +7,7 @@ android {
         minSdk 29
         targetSdk 35
         versionCode 15
-        versionName '0.14-perceptual'
+        versionName '0.15-stability-beta'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { release { minifyEnabled false } }

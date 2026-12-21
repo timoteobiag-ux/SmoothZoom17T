@@ -32,7 +32,7 @@ import android.widget.TextView;
 import java.util.Locale;
 import io.github.libxposed.service.XposedService;
 
-/** v0.14 controls. Existing camera preferences remain compatible. */
+/** v0.15 controls. Existing preset preferences remain compatible. */
 public final class SettingsActivity extends Activity {
     private static final int BG=0xff101722, CARD=0xff1a2433, LINE=0xff303e51,
             TEXT=0xfff2f6fc, MUTED=0xffb0bfd2, ACCENT=0xff6ee7f0,
@@ -43,21 +43,21 @@ public final class SettingsActivity extends Activity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private XposedService current;
     private SharedPreferences settings;
-    private TextView status,durationText,previewValue,previewTarget;
-    private Switch enable,directPreset,adaptive,separate;
+    private TextView status,durationText,previewValue,previewTarget,manualResponseText;
+    private Switch enable,directPreset,adaptive,separate,manualSmooth;
     private Button profileButton,directionButton,resetCurve;
     private CurveView editorCurve;
     private TextView editorSummary;
     private PresetRamp.Curve inCurve=PresetRamp.Curve.defaults(),outCurve=PresetRamp.Curve.defaults(),shownCurve=PresetRamp.Curve.defaults();
     private boolean editingOut;
-    private SeekBar duration;
-    private Button reset,replay;
+    private SeekBar duration,manualResponse;
+    private Button reset,replay,manualReset;
     private final Button[] choices=new Button[PRESETS.length];
     private CurveView curve;
     private ValueAnimator previewAnimator;
     private float simulatedZoom=1f, previewFrom=1f, previewTo=5f;
     private int previewGeneration;
-    private boolean loading, draggingDuration;
+    private boolean loading, draggingDuration, draggingManual;
     private final Runnable refresh=new Runnable(){
         @Override public void run(){connect();handler.postDelayed(this,1000);}
     };
@@ -113,23 +113,38 @@ public final class SettingsActivity extends Activity {
 
         add(column,heading("Xiaomi Smooth Zoom",28),0);
         TextView author=text("by_Timo",19,ACCENT);author.setTypeface(Typeface.DEFAULT,Typeface.BOLD);add(column,author,2);
-        add(column,text("v0.14  •  Camera 6.7.000480.0",12,MUTED),7);
+        add(column,text("v0.15  •  Camera 6.7.000480.0",12,MUTED),7);
         status=text("Connecting to Vector…",13,OFF);status.setPadding(dp(12),dp(10),dp(12),dp(10));status.setBackground(shape(CARD,12,LINE));add(column,status,18);
 
         section(column,"Zoom controls");
-        LinearLayout controls=card();enable=toggle(controls,"Smooth video zoom","Enable eased video zoom. Choose a preset ramp below.");
+        LinearLayout controls=card();enable=toggle(controls,"Smooth video zoom","Enable video zoom hooks, including your preset ramps.");
         divider(controls);directPreset=toggle(controls,"Direct preset easing","Keep actual camera zoom tracking the eased presets.");
         add(column,controls,10);
 
-        section(column,"Transition timing");
+        section(column,"Preset transition timing");
         LinearLayout timing=card();LinearLayout timingRow=horizontal();durationText=heading("300 ms",23);weighted(timingRow,durationText);
         reset=button("Reset");reset.setContentDescription("Reset duration to 300 milliseconds");timingRow.addView(reset,new LinearLayout.LayoutParams(WRAP,WRAP));add(timing,timingRow,0);
         add(timing,text("Shorter is faster; longer is more gradual.",13,MUTED),3);
         duration=new SeekBar(this);duration.setMax(380);duration.setProgress(180);duration.setMinimumHeight(dp(48));duration.setContentDescription("Easing duration in milliseconds");
         duration.setProgressTintList(ColorStateList.valueOf(ACCENT));duration.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));duration.setThumbTintList(ColorStateList.valueOf(ACCENT));
         add(timing,duration,10);LinearLayout limits=horizontal();weighted(limits,text("120 ms",12,MUTED));TextView max=text("500 ms",12,MUTED);limits.addView(max);add(timing,limits,1);
-        divider(timing);adaptive=toggle(timing,"Adaptive preset timing","Short jumps are quicker; large jumps take longer (120–650 ms). Manual zoom keeps its existing timing.");
+        divider(timing);adaptive=toggle(timing,"Adaptive preset timing","Short jumps are quicker; large jumps take longer (120–650 ms).");
         add(column,timing,10);
+
+        section(column,"Manual zoom");
+        LinearLayout manual=card();
+        manualSmooth=toggle(manual,"Smooth slider tracking","Follow your drag continuously. Turn off for stock manual zoom; presets stay eased.");
+        divider(manual);LinearLayout responseRow=horizontal();
+        manualResponseText=heading("100 ms",23);weighted(responseRow,manualResponseText);
+        manualReset=button("Reset");manualReset.setContentDescription("Reset manual responsiveness to 100 milliseconds");responseRow.addView(manualReset,new LinearLayout.LayoutParams(WRAP,WRAP));add(manual,responseRow,0);
+        add(manual,text("Slider response: faster on the left, gentler on the right. Separate from preset duration.",13,MUTED),4);
+        manualResponse=new SeekBar(this);manualResponse.setMax((ManualTracking.MAX_RESPONSE-ManualTracking.MIN_RESPONSE)/10);
+        manualResponse.setProgress((ManualTracking.DEFAULT_RESPONSE-ManualTracking.MIN_RESPONSE)/10);
+        manualResponse.setMinimumHeight(dp(48));manualResponse.setContentDescription("Manual slider responsiveness in milliseconds");
+        manualResponse.setProgressTintList(ColorStateList.valueOf(ACCENT));manualResponse.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));manualResponse.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        add(manual,manualResponse,10);LinearLayout manualLimits=horizontal();
+        weighted(manualLimits,text("60 ms · fast",12,MUTED));manualLimits.addView(text("180 ms · gentle",12,MUTED));add(manual,manualLimits,1);
+        add(column,manual,10);
 
         section(column,"Ramp editor");
         LinearLayout editor=card();separate=toggle(editor,"Separate zoom-in / zoom-out","Choose different curves in each direction.");
@@ -166,13 +181,34 @@ public final class SettingsActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar bar){draggingDuration=false;if(!loading&&settings!=null)saveDuration(bar.getProgress()+120);}
         });
         reset.setOnClickListener(v->{if(settings!=null){duration.setProgress(180);saveDuration(300);}});
+        manualSmooth.setOnCheckedChangeListener((button,value)->{
+            if(!loading&&settings!=null){saveBoolean(ManualTracking.ENABLED,value);updateManualControls(settings!=null);}
+        });
+        manualResponse.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            @Override public void onProgressChanged(SeekBar bar,int value,boolean user){
+                int ms=ManualTracking.MIN_RESPONSE+10*value;manualResponseText.setText(ms+" ms");
+                if(user&&!draggingManual&&!loading&&settings!=null)saveManualResponse(ms);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar){draggingManual=true;}
+            @Override public void onStopTrackingTouch(SeekBar bar){draggingManual=false;if(!loading&&settings!=null)saveManualResponse(ManualTracking.MIN_RESPONSE+10*bar.getProgress());}
+        });
+        manualReset.setOnClickListener(v->{if(settings!=null){
+            manualResponse.setProgress((ManualTracking.DEFAULT_RESPONSE-ManualTracking.MIN_RESPONSE)/10);
+            saveManualResponse(ManualTracking.DEFAULT_RESPONSE);
+        }});
         replay.setOnClickListener(v->startPreview(previewFrom,previewTo));
         refreshPreviewLabel();
     }
 
     private void setConnected(boolean ready){
         enable.setEnabled(ready);directPreset.setEnabled(ready);duration.setEnabled(ready);reset.setEnabled(ready);reset.setAlpha(ready?1f:.5f);
+        manualSmooth.setEnabled(ready);updateManualControls(ready);
         adaptive.setEnabled(ready);separate.setEnabled(ready);profileButton.setEnabled(ready);resetCurve.setEnabled(ready);directionButton.setEnabled(ready&&separate.isChecked());if(!ready&&editorCurve!=null)editorCurve.abortDrag();
+    }
+    private void updateManualControls(boolean connected){
+        boolean active=connected&&manualSmooth.isChecked();
+        manualResponse.setEnabled(active);manualReset.setEnabled(active);manualReset.setAlpha(active?1f:.5f);
+        manualResponseText.setAlpha(active?1f:.5f);
     }
     private void status(String value,int color){status.setText(value);status.setTextColor(color);}
     private void saveBoolean(String key,boolean value){
@@ -206,6 +242,10 @@ public final class SettingsActivity extends Activity {
         try{settings.edit().putInt("duration_replay_v7",ZoomMath.duration(value)).apply();status("●  Vector connected · settings saved",ON);}
         catch(Throwable t){saveFailed();}
     }
+    private void saveManualResponse(int value){
+        try{settings.edit().putInt(ManualTracking.RESPONSE,ManualTracking.response(value)).apply();status("●  Vector connected · settings saved",ON);}
+        catch(Throwable t){saveFailed();}
+    }
     private void saveFailed(){settings=null;current=null;setConnected(false);status("Could not save. Reconnecting to Vector…",OFF);}
     private void connect(){
         XposedService s=((ZoomApplication)getApplication()).service;
@@ -215,6 +255,9 @@ public final class SettingsActivity extends Activity {
             settings=s.getRemotePreferences("settings");current=s;loading=true;
             enable.setChecked(settings.getBoolean("enabled_replay_v7",false));
             directPreset.setChecked(settings.getBoolean("direct_preset_v11",true));
+            manualSmooth.setChecked(settings.getBoolean(ManualTracking.ENABLED,true));
+            int manualMs=ManualTracking.response(settings.getInt(ManualTracking.RESPONSE,ManualTracking.DEFAULT_RESPONSE));
+            manualResponse.setProgress(Math.round((manualMs-ManualTracking.MIN_RESPONSE)/10f));
             inCurve=readCurve(PresetRamp.IN);outCurve=readCurve(PresetRamp.OUT);
             adaptive.setChecked(settings.getBoolean(PresetRamp.ADAPTIVE,false));separate.setChecked(settings.getBoolean(PresetRamp.SEPARATE,false));if(!separate.isChecked())editingOut=false;
             duration.setProgress(ZoomMath.duration(settings.getInt("duration_replay_v7",300))-120);
