@@ -3,9 +3,9 @@ package dev.smoothzoom.zt;
 /** Pure normalized preset interpolation; no camera APIs or manual zoom state. */
 public final class PresetRamp {
     private PresetRamp() {}
-    public static final int CINEMATIC=0,NATURAL=1,SNAPPY=2,SLOW=3,CUSTOM=4,LINEAR=5,PERCEPTUAL=6,SILKY=7,FLUID=8,PRECISION=9;
-    public static final String[] LABELS={"Cinematic","Natural","Snappy","Ease-in","Custom Bézier","Linear","Perceptual","Silky","Fluid (Vivo-inspired)","Precision (Huawei-inspired)"};
-    public static final String[] KEYS={"cinematic","natural","snappy","ease-in","custom-bezier","linear","perceptual","silky","fluid","precision"};
+    public static final int CINEMATIC=0,NATURAL=1,SNAPPY=2,SLOW=3,CUSTOM=4,LINEAR=5,PERCEPTUAL=6,SILKY=7,FLUID=8,PRECISION=9,CINEMA_GLIDE=10;
+    public static final String[] LABELS={"Cinematic","Natural","Snappy","Ease-in","Custom Bézier","Linear","Perceptual","Silky","Fluid (Vivo-inspired)","Precision (Huawei-inspired)","Cinema Glide"};
+    public static final String[] KEYS={"cinematic","natural","snappy","ease-in","custom-bezier","linear","perceptual","silky","fluid","precision","cinema-glide"};
     public static final String IN="ramp_v13_in_", OUT="ramp_v13_out_", SEPARATE="ramp_v13_separate", ADAPTIVE="ramp_v13_adaptive";
     public static final int[] DEFAULT_POINTS={333,1000,667,1000};
     private static int bound(int n){return Math.max(0,Math.min(1000,n));}
@@ -25,7 +25,7 @@ public final class PresetRamp {
         }
         public String label(){return LABELS[profile];}
         public String key(){return KEYS[profile];}
-        public boolean perceptual(){return profile==PERCEPTUAL||profile==SILKY||profile==FLUID||profile==PRECISION;}
+        public boolean perceptual(){return profile==PERCEPTUAL||profile==SILKY||profile==FLUID||profile==PRECISION||profile==CINEMA_GLIDE;}
         /** Preview of the intended magnification, not a measured camera image. */
         public float previewRatio(float from,float to,float fraction){
             float progress=evaluate(fraction);
@@ -39,6 +39,7 @@ public final class PresetRamp {
             if(fraction>=1)return 1f;
             double t=fraction,r=1-t;
             switch(profile){
+                case CINEMA_GLIDE:return CinematicMotion.ease(fraction);
                 case NATURAL:return (float)(t*t*(3-2*t));
                 case SNAPPY:return (float)(1-r*r*r*r*r);
                 case SLOW:return (float)(t*t);

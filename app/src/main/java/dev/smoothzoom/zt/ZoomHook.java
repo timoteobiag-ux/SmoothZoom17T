@@ -117,6 +117,7 @@ public final class ZoomHook extends XposedModule {
         final boolean bypass;
         float lastRequested=Float.NaN,lastActual=Float.NaN;
         int direction,frames,requestedReversals,actualReversals,rejected,nextSample;
+        int gapsOver50;long largestGap;
         NativeRun(int id,Entry e,int duration,boolean modified,boolean bypass,boolean learnLens){
             this.id=id;this.action=e.action;this.target=e.target;this.duration=duration;this.mode=e.mode;this.owner=new WeakReference<>(e.owner);this.from=e.factoryFrom;this.learnLens=learnLens;
             this.source=e.index?"INDEX":"TOGGLE";this.modified=modified;this.bypass=bypass;
@@ -189,6 +190,7 @@ public final class ZoomHook extends XposedModule {
         if(indexReady&&managerReady)installTargetHint(loader);
         if(indexReady&&managerReady)installDiagnostics(loader);
         if(indexReady&&managerReady)installPerceptual(loader);
+        info("V17_READY cinemaDuration="+cinemaDuration()+" lensGlide="+advancedFlag(CinematicMotion.LENS_GLIDE));
         info("V16_PHOTO_READY installed="+photoReady+" enabled="+photoEnabled());
         info("V16_MANUAL_READY installed="+manualHookReady+" smoothing="+manualSmooth()+" response="+manualResponse()+" sliderAction="+SLIDER_ACTION+" minInterval="+ManualTracking.MIN_INTERVAL_MS);
         info("V11_READY enabled="+enabled()+" duration="+duration()+" indexHooks="+indexReady+" toggleHooks="+toggleReady+" curve=v14-configurable perceptualMapper="+perceptualReady+" directPreset="+directPreset()+" indexHint="+indexHintReady+" toggleHint="+toggleHintReady+" targetTrace="+targetTraceReady+" requestTrace="+requestTraceReady+" resultTrace="+resultTraceReady);
@@ -489,10 +491,12 @@ public final class ZoomHook extends XposedModule {
         }catch(Throwable t){info("V11_RESULT_TRACE_UNAVAILABLE "+t.getClass().getSimpleName());}
     }
     private static int lensSlot(int mode,float from,float to){return (mode==PHOTO_MODE?2:0)+(to>from?0:1);}
-    private boolean lensCrosses(int mode,float from,float to){
+    private LensObservation matchingLens(int mode,float from,float to){
         LensObservation o=observedLens.get(lensSlot(mode,from,to));
-        return o!=null&&SystemClock.uptimeMillis()-o.at<300000L&&MotionSmoothing.crosses(from,to,o.before,o.after);
+        long age=o==null?-1:SystemClock.uptimeMillis()-o.at;
+        return o!=null&&age>=0&&age<300000L&&MotionSmoothing.crosses(from,to,o.before,o.after)?o:null;
     }
+    private boolean lensCrosses(int mode,float from,float to){return matchingLens(mode,from,to)!=null;}
     private synchronized void observeLens(Trace t,TotalCaptureResult result,long now){
         if(!t.learning||now>t.learnUntil||trace!=t||!PresetRamp.validStart(t.from,t.target))return;
         String id=result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
@@ -560,6 +564,7 @@ public final class ZoomHook extends XposedModule {
             boolean adaptive=false,separate=false;
             float handoff=0;boolean lensExtended=false;
             PresetRamp.LogMapper mapper=null;
+            CinematicMotion.LensGlide glide=null;boolean cinema=false;
             // V13 preferences are consulted exclusively in a verified preset
             // animator construction. Manual following has separate preferences.
             // Missing preferences or camera symbols fall back to the proven defaults.
@@ -576,9 +581,20 @@ public final class ZoomHook extends XposedModule {
                     ramp=PresetRamp.choose(in,out,separate,from,e.target);
                 }
                 if(ramp.perceptual())mapper=perceptualMapper(e,a);
-                ms=PresetRamp.timing(ms,adaptive,from,e.target);
-                if(advancedFlag(MotionSmoothing.LENS_TIMING)&&rearFragment(e.owner)&&matchingFactory(e,a)&&lensCrosses(e.mode,e.factoryFrom,e.factoryTo)){
-                    ms=MotionSmoothing.lensDuration(ms);lensExtended=true;
+                cinema=ramp.profile==PresetRamp.CINEMA_GLIDE;
+                ms=cinema?CinematicMotion.timing(cinemaDuration(),adaptive,from,e.target):PresetRamp.timing(ms,adaptive,from,e.target);
+                boolean lensTiming=advancedFlag(MotionSmoothing.LENS_TIMING);
+                boolean lensGlide=cinema&&mapper!=null&&advancedFlag(CinematicMotion.LENS_GLIDE);
+                if((lensTiming||lensGlide)&&rearFragment(e.owner)&&matchingFactory(e,a)){
+                    LensObservation observed=matchingLens(e.mode,e.factoryFrom,e.factoryTo);
+                    if(observed!=null){
+                        if(lensTiming){
+                            int before=ms;
+                            ms=cinema?CinematicMotion.clampDuration(ms+Math.min(80,Math.max(20,ms/6))):MotionSmoothing.lensDuration(ms);
+                            lensExtended=ms!=before;
+                        }
+                        if(lensGlide)glide=CinematicMotion.LensGlide.build(e.factoryFrom,e.factoryTo,observed.before,observed.after);
+                    }
                 }
                 // Only a measured recent, same-direction handoff with matching
                 // start and a verified log mapper may modify the chosen shape.
@@ -586,7 +602,7 @@ public final class ZoomHook extends XposedModule {
                     &&recent.owner.get()==e.owner&&SystemClock.uptimeMillis()-recent.time<=120L
                     &&PresetRamp.validStart(recent.actual,e.factoryFrom)
                     &&Math.abs(recent.actual-e.factoryFrom)<=Math.max(.015f,e.factoryFrom*.015f)){
-                    handoff=MotionSmoothing.handoffWeight(recent.velocity,e.factoryFrom,e.factoryTo,ms);
+                    handoff=cinema?CinematicMotion.handoffWeight(recent.velocity,e.factoryFrom,e.factoryTo,ms):MotionSmoothing.handoffWeight(recent.velocity,e.factoryFrom,e.factoryTo,ms);
                 }
             }
             // Non-numbered targets keep the native curve, but still avoid
@@ -595,7 +611,13 @@ public final class ZoomHook extends XposedModule {
                 a.setDuration(ms);
                 final PresetRamp.Curve selected=ramp;
                 final PresetRamp.LogMapper mapped=mapper;final float weight=handoff;
-                a.setInterpolator(mapped==null?selected::evaluate:t->mapped.position(weight==0?selected.evaluate(t):MotionSmoothing.blend(selected.evaluate(t),t,weight)));
+                final boolean cinematic=cinema;final CinematicMotion.LensGlide lensMap=glide;
+                a.setInterpolator(mapped==null?selected::evaluate:t->{
+                    float p=selected.evaluate(t);
+                    if(weight!=0)p=cinematic?CinematicMotion.blend(p,t,weight):MotionSmoothing.blend(p,t,weight);
+                    if(lensMap!=null)p=lensMap.progress(p);
+                    return mapped.position(p);
+                });
                 applied=true;
             }catch(Throwable failure){
                 try{a.setDuration(stock);}catch(Throwable ignored){}
@@ -603,8 +625,9 @@ public final class ZoomHook extends XposedModule {
                 info("V11_ANIMATOR_SKIP "+failure.getClass().getSimpleName());
             }
             stopManualRamps();
-            NativeRun run=new NativeRun(++sequence,e,(int)Math.min(Integer.MAX_VALUE,Math.max(0,a.getDuration())),applied,directPreset(),applied&&advancedFlag(MotionSmoothing.LENS_TIMING)&&matchingFactory(e,a)&&rearFragment(e.owner));
+            NativeRun run=new NativeRun(++sequence,e,(int)Math.min(Integer.MAX_VALUE,Math.max(0,a.getDuration())),applied,directPreset(),applied&&(advancedFlag(MotionSmoothing.LENS_TIMING)||(cinema&&mapper!=null&&advancedFlag(CinematicMotion.LENS_GLIDE)))&&matchingFactory(e,a)&&rearFragment(e.owner));
             nativeRuns.put(a,run);
+            if(applied&&cinema)info("V17_CINEMA id="+run.id+" mode="+run.mode+" duration="+run.duration+" from="+from+" target="+run.target+" mapping="+(mapper!=null?"log-native":"normalized-fallback")+" handoff="+handoff+" lensGlide="+(glide!=null)+" lensTiming="+lensExtended);
             if(applied)info("V16_PRESET mode="+run.mode+" handoff="+handoff+" lensTiming="+lensExtended+" id="+run.id+" source="+run.source+" from="+from+" target="+run.target+" rangeAdaptive="+(adaptive&&PresetRamp.validStart(from,e.target))+" curve="+ramp.key()+" mapping="+(mapper!=null?"log-native":ramp.perceptual()?"normalized-fallback":"legacy")+" duration="+run.duration);
             info("V11_NATIVE id="+run.id+" source="+run.source+" target="+run.target+" action="+run.action+" stock="+stock+" duration="+run.duration+" curve="+(applied?ramp.key():"stock")+" applied="+applied+" direct="+run.bypass);
         }catch(Throwable t){info("V11_CONFIG_SKIP "+t.getClass().getSimpleName());}
@@ -637,6 +660,7 @@ public final class ZoomHook extends XposedModule {
                     " frames="+run.frames+" requestedReversals="+run.requestedReversals+
                     " managerReversals="+run.actualReversals+" rejected="+run.rejected+" hintCleared="+run.hintCleared+
                     " elapsed="+(SystemClock.uptimeMillis()-run.began));
+                if(run.modified)info("V17_PACING id="+run.id+" nativeRequests="+run.frames+" maxGapMs="+run.largestGap+" gapsOver50Ms="+run.gapsOver50+" rejected="+run.rejected+" canceled="+(terminal==2));
             }
         }
     }
@@ -669,6 +693,7 @@ public final class ZoomHook extends XposedModule {
                 if(Float.isFinite(run.lastActual)&&Float.isFinite(actual)&&(actual-run.lastActual)*run.direction<-EPS)run.actualReversals++;
             }
             long now=SystemClock.uptimeMillis();
+            if(run.frames>0&&now>=run.lastFrameAt){long gap=now-run.lastFrameAt;run.largestGap=Math.max(run.largestGap,gap);if(gap>50)run.gapsOver50++;}
             if(run.frames>0&&Boolean.TRUE.equals(result)&&PresetRamp.validStart(run.lastActual,actual)&&now>run.lastFrameAt&&now-run.lastFrameAt<=100L){
                 float measured=(float)(Math.log((double)actual/run.lastActual)/(now-run.lastFrameAt));
                 run.velocity=Float.isFinite(run.velocity)?(.6f*measured+.4f*run.velocity):measured;
@@ -893,6 +918,7 @@ public final class ZoomHook extends XposedModule {
     private boolean manualSmooth(){try{return prefs!=null&&prefs.getBoolean(ManualTracking.ENABLED,true);}catch(Throwable t){return false;}}
     private int manualResponse(){try{return ManualTracking.response(prefs.getInt(ManualTracking.RESPONSE,ManualTracking.DEFAULT_RESPONSE));}catch(Throwable t){return ManualTracking.DEFAULT_RESPONSE;}}
     private boolean directPreset(){try{return prefs!=null&&prefs.getBoolean("direct_preset_v11",true);}catch(Throwable t){return false;}}
+    private int cinemaDuration(){try{return CinematicMotion.clampDuration(prefs.getInt(CinematicMotion.DURATION,CinematicMotion.DEFAULT));}catch(Throwable t){return CinematicMotion.DEFAULT;}}
     private int duration(){try{return ZoomMath.duration(prefs.getInt("duration_replay_v7",300));}catch(Throwable t){return 300;}}
     private float readRatio(Object manager){try{return (Float)getter.invoke(manager);}catch(Throwable t){return Float.NaN;}}
     private boolean alive(Object manager){

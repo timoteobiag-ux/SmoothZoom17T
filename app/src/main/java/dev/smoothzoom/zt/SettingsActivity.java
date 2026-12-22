@@ -32,7 +32,7 @@ import android.widget.TextView;
 import java.util.Locale;
 import io.github.libxposed.service.XposedService;
 
-/** v0.16 controls. Existing preset preferences remain compatible. */
+/** v0.17 controls. Existing preset preferences remain compatible. */
 public final class SettingsActivity extends Activity {
     private static final int BG=0xff101722, CARD=0xff1a2433, LINE=0xff303e51,
             TEXT=0xfff2f6fc, MUTED=0xffb0bfd2, ACCENT=0xff6ee7f0,
@@ -43,21 +43,21 @@ public final class SettingsActivity extends Activity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private XposedService current;
     private SharedPreferences settings;
-    private TextView status,durationText,previewValue,previewTarget,manualResponseText;
-    private Switch enable,directPreset,adaptive,separate,manualSmooth,photoEnable,photoPreset,photoSlider,handoff,lensTiming;
+    private TextView status,durationText,previewValue,previewTarget,manualResponseText,cinemaDurationText;
+    private Switch enable,directPreset,adaptive,separate,manualSmooth,photoEnable,photoPreset,photoSlider,handoff,lensTiming,lensGlide;
     private Button profileButton,directionButton,resetCurve;
     private CurveView editorCurve;
     private TextView editorSummary;
     private PresetRamp.Curve inCurve=PresetRamp.Curve.defaults(),outCurve=PresetRamp.Curve.defaults(),shownCurve=PresetRamp.Curve.defaults();
     private boolean editingOut;
-    private SeekBar duration,manualResponse;
-    private Button reset,replay,manualReset;
+    private SeekBar duration,manualResponse,cinemaDuration;
+    private Button reset,replay,manualReset,cinemaReset;
     private final Button[] choices=new Button[PRESETS.length];
     private CurveView curve;
     private ValueAnimator previewAnimator;
     private float simulatedZoom=1f, previewFrom=1f, previewTo=5f;
     private int previewGeneration;
-    private boolean loading, draggingDuration, draggingManual;
+    private boolean loading, draggingDuration, draggingManual,draggingCinema;
     private final Runnable refresh=new Runnable(){
         @Override public void run(){connect();handler.postDelayed(this,1000);}
     };
@@ -113,7 +113,7 @@ public final class SettingsActivity extends Activity {
 
         add(column,heading("Xiaomi Smooth Zoom",28),0);
         TextView author=text("by_Timo",19,ACCENT);author.setTypeface(Typeface.DEFAULT,Typeface.BOLD);add(column,author,2);
-        add(column,text("v0.16  •  Camera 6.7.000480.0",12,MUTED),7);
+        add(column,text("v0.17  •  Camera 6.7.000480.0",12,MUTED),7);
         status=text("Connecting to Vector…",13,OFF);status.setPadding(dp(12),dp(10),dp(12),dp(10));status.setBackground(shape(CARD,12,LINE));add(column,status,18);
 
         section(column,"Zoom controls");
@@ -130,7 +130,15 @@ public final class SettingsActivity extends Activity {
         duration=new SeekBar(this);duration.setMax(380);duration.setProgress(180);duration.setMinimumHeight(dp(48));duration.setContentDescription("Easing duration in milliseconds");
         duration.setProgressTintList(ColorStateList.valueOf(ACCENT));duration.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));duration.setThumbTintList(ColorStateList.valueOf(ACCENT));
         add(timing,duration,10);LinearLayout limits=horizontal();weighted(limits,text("120 ms",12,MUTED));TextView max=text("500 ms",12,MUTED);limits.addView(max);add(timing,limits,1);
-        divider(timing);adaptive=toggle(timing,"Adaptive preset timing","Short jumps are quicker; large jumps take longer (120–650 ms).");
+        divider(timing);adaptive=toggle(timing,"Adaptive preset timing","Short jumps are quicker; large jumps take longer. Standard profiles: 120–650 ms.");
+        divider(timing);
+        LinearLayout cinemaRow=horizontal();cinemaDurationText=heading("900 ms",23);weighted(cinemaRow,cinemaDurationText);
+        cinemaReset=button("Reset");cinemaReset.setContentDescription("Reset Cinema Glide duration to 900 milliseconds");cinemaRow.addView(cinemaReset);add(timing,cinemaRow,0);
+        add(timing,text("Cinema Glide duration · only used by that ramp. Adaptive timing shortens smaller jumps.",13,MUTED),4);
+        cinemaDuration=new SeekBar(this);cinemaDuration.setMax((CinematicMotion.MAX-CinematicMotion.MIN)/10);cinemaDuration.setProgress((CinematicMotion.DEFAULT-CinematicMotion.MIN)/10);
+        cinemaDuration.setMinimumHeight(dp(48));cinemaDuration.setContentDescription("Cinema Glide preset duration");
+        cinemaDuration.setProgressTintList(ColorStateList.valueOf(ACCENT));cinemaDuration.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));cinemaDuration.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        add(timing,cinemaDuration,10);LinearLayout cinemaLimits=horizontal();weighted(cinemaLimits,text("400 ms",12,MUTED));cinemaLimits.addView(text("1200 ms",12,MUTED));add(timing,cinemaLimits,1);
         add(column,timing,10);
 
         section(column,"Manual zoom");
@@ -152,6 +160,7 @@ public final class SettingsActivity extends Activity {
         section(column,"Advanced motion");
         LinearLayout advanced=card();handoff=toggle(advanced,"Smooth preset handoff (beta)","Carry a little motion into a rapid tap with a matching log-mapped start. Reversals keep the selected curve.");
         divider(advanced);lensTiming=toggle(advanced,"Lens-aware timing (beta)","If the camera reports a physical lens change, allow slightly longer future transitions across that range. No forced lens switching.");
+        divider(advanced);lensGlide=toggle(advanced,"Cinema lens glide (experimental)","Only Cinema Glide: slightly speed through a previously observed physical lens transition. Needs camera metadata; no lens forcing.");
         add(column,advanced,10);
         section(column,"Ramp editor");
         LinearLayout editor=card();separate=toggle(editor,"Separate zoom-in / zoom-out","Choose different curves in each direction.");
@@ -186,6 +195,16 @@ public final class SettingsActivity extends Activity {
         photoSlider.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null){saveBoolean(MotionSmoothing.PHOTO_SLIDER,value);updateManualControls(settings!=null);}});
         handoff.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean(MotionSmoothing.HANDOFF,value);});
         lensTiming.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean(MotionSmoothing.LENS_TIMING,value);});
+        lensGlide.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean(CinematicMotion.LENS_GLIDE,value);});
+        cinemaDuration.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            @Override public void onProgressChanged(SeekBar bar,int value,boolean user){
+                int ms=CinematicMotion.MIN+10*value;cinemaDurationText.setText(ms+" ms");refreshPreviewLabel();
+                if(user&&!draggingCinema&&!loading&&settings!=null)saveCinemaDuration(ms);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar){draggingCinema=true;}
+            @Override public void onStopTrackingTouch(SeekBar bar){draggingCinema=false;if(!loading&&settings!=null)saveCinemaDuration(CinematicMotion.MIN+10*bar.getProgress());}
+        });
+        cinemaReset.setOnClickListener(v->{if(settings!=null){cinemaDuration.setProgress((CinematicMotion.DEFAULT-CinematicMotion.MIN)/10);saveCinemaDuration(CinematicMotion.DEFAULT);}});
         directPreset.setOnCheckedChangeListener((button,value)->{if(!loading&&settings!=null)saveBoolean("direct_preset_v11",value);});
         duration.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             @Override public void onProgressChanged(SeekBar bar,int value,boolean user){durationText.setText((value+120)+" ms");refreshPreviewLabel();if(user&&!draggingDuration&&!loading&&settings!=null)saveDuration(value+120); }
@@ -214,7 +233,7 @@ public final class SettingsActivity extends Activity {
 
     private void setConnected(boolean ready){
         enable.setEnabled(ready);directPreset.setEnabled(ready);duration.setEnabled(ready);reset.setEnabled(ready);reset.setAlpha(ready?1f:.5f);
-        manualSmooth.setEnabled(ready);photoEnable.setEnabled(ready);handoff.setEnabled(ready);lensTiming.setEnabled(ready);updateManualControls(ready);
+        manualSmooth.setEnabled(ready);photoEnable.setEnabled(ready);handoff.setEnabled(ready);lensTiming.setEnabled(ready);lensGlide.setEnabled(ready);cinemaDuration.setEnabled(ready);cinemaReset.setEnabled(ready);updateManualControls(ready);
         adaptive.setEnabled(ready);separate.setEnabled(ready);profileButton.setEnabled(ready);resetCurve.setEnabled(ready);directionButton.setEnabled(ready&&separate.isChecked());if(!ready&&editorCurve!=null)editorCurve.abortDrag();
     }
     private void updateManualControls(boolean connected){
@@ -240,16 +259,23 @@ public final class SettingsActivity extends Activity {
         if(editorCurve==null)return;PresetRamp.Curve c=editCurve();profileButton.setText(c.label()+" ▾");
         directionButton.setText(separate.isChecked()?(editingOut?"Zoom-out":"Zoom-in"):"Both directions");
         directionButton.setEnabled(settings!=null&&separate.isChecked());
-        String[] desc={"Cubic ease-out · original working curve","Smooth start and finish","Fast start, longer gentle finish","Slow start, accelerating finish","Drag either handle to shape the curve","Constant progress","Soft launch, long deceleration · log zoom progress","Gentle start and stop · log zoom progress","Soft acceleration and a gradual finish · original Vivo-inspired log curve","Responsive acceleration and controlled landing · original Huawei-inspired log curve"};
+        String[] desc={"Cubic ease-out · original working curve","Smooth start and finish","Fast start, longer gentle finish","Slow start, accelerating finish","Drag either handle to shape the curve","Constant progress","Soft launch, long deceleration · log zoom progress","Gentle start and stop · log zoom progress","Soft acceleration and a gradual finish · original Vivo-inspired log curve","Responsive acceleration and controlled landing · original Huawei-inspired log curve","Cinema Glide · soft launch, early peak and long braking · log zoom progress"};
         editorSummary.setText(desc[c.profile]+(c.profile==PresetRamp.CUSTOM?String.format(Locale.US,"\nP1 %.2f, %.2f   P2 %.2f, %.2f",c.x1/1000f,c.y1/1000f,c.x2/1000f,c.y2/1000f):""));editorCurve.invalidate();
     }
     private void refreshPreviewLabel(){
         if(curve==null||previewTarget==null||adaptive==null||separate==null)return;
         cancelPreview();shownCurve=PresetRamp.choose(inCurve,outCurve,separate.isChecked(),previewFrom,previewTo);
-        int ms=PresetRamp.timing(duration.getProgress()+120,adaptive.isChecked(),previewFrom,previewTo);
+        int ms=previewTiming(shownCurve,previewFrom,previewTo);
         previewTarget.setText(ratio(previewFrom)+" → "+ratio(previewTo)+"  •  "+shownCurve.label()+"  •  "+ms+" ms");
         // Changing settings cancels only the simulation, never the camera.
         simulatedZoom=previewFrom;previewValue.setText(ratio(simulatedZoom));curve.setProgress(0f);
+    }
+    private int previewTiming(PresetRamp.Curve c,float from,float to){
+        return c.profile==PresetRamp.CINEMA_GLIDE?CinematicMotion.timing(CinematicMotion.MIN+10*cinemaDuration.getProgress(),adaptive.isChecked(),from,to):PresetRamp.timing(duration.getProgress()+120,adaptive.isChecked(),from,to);
+    }
+    private void saveCinemaDuration(int value){
+        try{settings.edit().putInt(CinematicMotion.DURATION,CinematicMotion.clampDuration(value)).apply();status("●  Vector connected · settings saved",ON);}
+        catch(Throwable t){saveFailed();}
     }
     private void saveDuration(int value){
         try{settings.edit().putInt("duration_replay_v7",ZoomMath.duration(value)).apply();status("●  Vector connected · settings saved",ON);}
@@ -274,6 +300,8 @@ public final class SettingsActivity extends Activity {
             photoSlider.setChecked(settings.getBoolean(MotionSmoothing.PHOTO_SLIDER,true));
             handoff.setChecked(settings.getBoolean(MotionSmoothing.HANDOFF,false));
             lensTiming.setChecked(settings.getBoolean(MotionSmoothing.LENS_TIMING,false));
+            lensGlide.setChecked(settings.getBoolean(CinematicMotion.LENS_GLIDE,false));
+            cinemaDuration.setProgress(Math.round((CinematicMotion.clampDuration(settings.getInt(CinematicMotion.DURATION,CinematicMotion.DEFAULT))-CinematicMotion.MIN)/10f));
             int manualMs=ManualTracking.response(settings.getInt(ManualTracking.RESPONSE,ManualTracking.DEFAULT_RESPONSE));
             manualResponse.setProgress(Math.round((manualMs-ManualTracking.MIN_RESPONSE)/10f));
             inCurve=readCurve(PresetRamp.IN);outCurve=readCurve(PresetRamp.OUT);
@@ -291,7 +319,7 @@ public final class SettingsActivity extends Activity {
     private void startPreview(float from,float to){
         cancelPreview();previewFrom=from;previewTo=to;selectPreviewTarget(to);
         final PresetRamp.Curve used=PresetRamp.choose(inCurve,outCurve,separate.isChecked(),from,to);shownCurve=used;
-        final int ms=PresetRamp.timing(duration.getProgress()+120,adaptive.isChecked(),from,to);
+        final int ms=previewTiming(used,from,to);
         previewTarget.setText(ratio(from)+" → "+ratio(to)+"  •  "+used.label()+"  •  "+ms+" ms");
         simulatedZoom=from;previewValue.setText(ratio(from));curve.setProgress(0f);
         if(Math.abs(from-to)<.0001f){curve.setProgress(1f);return;}
